@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: sky-capy-turbo-rally
+    runtime: node
+    plan: free
+    region: virginia
+    autoDeployTrigger: "off"
+    buildCommand: npm ci && npm run build
+    startCommand: npm start
+    healthCheckPath: /healthz
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: NODE_VERSION
+        value: "22"
+      - key: ALLOWED_ORIGINS
+        value: https://sky-capy-turbo-rally.onrender.com

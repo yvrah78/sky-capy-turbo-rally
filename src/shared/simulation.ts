@@ -1,0 +1,1225 @@
+import {
+  BASE_CRUISE_SPEED,
+  BOOST_SPEED_BONUS,
+  BOT_ROSTER,
+  COUNTDOWN_SECONDS,
+  CRATE_RESPAWN_SEC,
+  FIRE_COOLDOWN,
+  MAX_ALTITUDE_SPEED,
+  MAX_LATERAL_SPEED,
+  MAX_NORMAL_SPEED,
+  MAX_SHIELDS,
+  MIN_RACERS_WITH_BOTS,
+  MIN_STUN_SPEED,
+  PEPPER_SPEED_BONUS,
+  PINATA_RESPAWN_SEC,
+  ROLL_COOLDOWN,
+  ROLL_DURATION,
+  TOTAL_LAPS,
+  TRACK_CRUISE_ALTITUDE,
+  TRACK_HALF_WIDTH,
+  TRACK_MAX_ALTITUDE,
+  TRACK_MIN_ALTITUDE,
+  TRACK_SOFT_WALL,
+} from './constants.js';
+import { DEFAULT_TRACK, SkyTrack } from './track.js';
+import type {
+  GameEvent,
+  HazardState,
+  ItemId,
+  PilotId,
+  PlayerInput,
+  ProjectileState,
+  RaceSnapshotPayload,
+  RacerState,
+  RoomPhase,
+  SnapshotRacer,
+} from './types.js';
+
+export const NEUTRAL_INPUT: PlayerInput = {
+  seq: 0,
+  steer: 0,
+  pitch: 0,
+  drift: false,
+  fire: false,
+  roll: false,
+  useItem: false,
+};
+
+export interface ParticipantSpec {
+  id: string;
+  name: string;
+  pilot: PilotId;
+  isHost: boolean;
+  ready: boolean;
+}
+
+export class RaceSimulation {
+  readonly track: SkyTrack;
+  phase: RoomPhase = 'lobby';
+  tick = 0;
+  countdownTimer = 0;
+  lastCountdownWhole = -1;
+  raceElapsedMs = 0;
+  firstHumanFinishMs: number | null = null;
+
+  racers: RacerState[] = [];
+  projectiles: ProjectileState[] = [];
+  hazards: HazardState[] = [];
+  crateCooldowns: number[];
+  pinataCooldowns: number[];
+
+  private nextEventId = 1;
+  private nextEntitySeq = 1;
+  private ringCooldownByRacer = new Map<string, Map<number, number>>();
+  private padCooldownByRacer = new Map<string, Map<number, number>>();
+  private prevDriftByRacer = new Map<string, boolean>();
+  private rng: () => number;
+
+  constructor(track: SkyTrack = DEFAULT_TRACK, rng: () => number = Math.random) {
+    this.track = track;
+    this.rng = rng;
+    this.crateCooldowns = new Array(track.crates.length).fill(0);
+    this.pinataCooldowns = new Array(track.pinatas.length).fill(0);
+  }
+
+  startRace(humans: ParticipantSpec[]): GameEvent[] {
+    const events: GameEvent[] = [];
+    this.phase = 'countdown';
+    this.tick = 0;
+    this.countdownTimer = COUNTDOWN_SECONDS;
+    this.lastCountdownWhole = COUNTDOWN_SECONDS;
+    this.raceElapsedMs = 0;
+    this.firstHumanFinishMs = null;
+    this.projectiles = [];
+    this.hazards = [];
+    this.crateCooldowns.fill(0);
+    this.pinataCooldowns.fill(0);
+    this.ringCooldownByRacer.clear();
+    this.padCooldownByRacer.clear();
+    this.prevDriftByRacer.clear();
+
+    const participants: Array<ParticipantSpec & { isBot: boolean }> = humans.map((h) => ({
+      ...h,
+      isBot: false,
+    }));
+
+    // Fill remaining grid slots up to MIN_RACERS_WITH_BOTS with lively AI bots
+    const botsNeeded = Math.max(0, MIN_RACERS_WITH_BOTS - participants.length);
+    for (let i = 0; i < botsNeeded; i++) {
+      const botDef = BOT_ROSTER[i % BOT_ROSTER.length]!;
+      participants.push({
+        id: `bot-${i + 1}`,
+        name: `${botDef.name} [AI]`,
+        pilot: botDef.pilot,
+        isHost: false,
+        ready: true,
+        isBot: true,
+      });
+    }
+
+    const L = this.track.length;
+    this.racers = participants.map((p, idx) => {
+      const row = Math.floor(idx / 2);
+      const col = idx % 2 === 0 ? -4.8 : 4.8;
+      const startOffset = 10 + row * 7.5;
+      const startS = this.track.wrapS(L - startOffset);
+      return {
+        id: p.id,
+        name: p.name,
+        pilot: p.pilot,
+        isBot: p.isBot,
+        isHost: p.isHost,
+        ready: true,
+        connected: true,
+        s: startS,
+        lateral: col,
+        altitude: TRACK_CRUISE_ALTITUDE,
+        latVel: 0,
+        altVel: 0,
+        speed: 0,
+        headingOffset: 0,
+        bankAngle: 0,
+        pitchAngle: 0,
+        lap: 0,
+        totalProgress: -startOffset,
+        rank: idx + 1,
+        finished: false,
+        finishTimeMs: null,
+        shields: MAX_SHIELDS,
+        boostEnergy: 25,
+        boostTimer: 0,
+        pepperTimer: 0,
+        driftDir: 0,
+        driftCharge: 0,
+        driftTier: 0,
+        rollTimer: 0,
+        rollDir: 1,
+        rollCooldown: 0,
+        fireCooldown: 0,
+        stunTimer: 0,
+        jamTimer: 0,
+        ringCombo: 0,
+        ringComboTimer: 0,
+        item: null,
+        pendingItem: null,
+        itemRouletteTimer: 0,
+        incomingLock: false,
+        stats: {
+          hits: 0,
+          rings: 0,
+          deflections: 0,
+          pinatas: 0,
+        },
+      };
+    });
+
+    events.push(this.emit('countdown', { value: COUNTDOWN_SECONDS }));
+    return events;
+  }
+
+  resetToLobby(): void {
+    this.phase = 'lobby';
+    this.countdownTimer = 0;
+    this.raceElapsedMs = 0;
+    this.firstHumanFinishMs = null;
+    this.racers = [];
+    this.projectiles = [];
+    this.hazards = [];
+  }
+
+  removeHuman(playerId: string): void {
+    const r = this.racers.find((x) => x.id === playerId);
+    if (r) {
+      r.connected = false;
+      r.isBot = true; // AI takes over smoothly if they disconnect mid-race
+    }
+  }
+
+  step(dt: number, humanInputs: ReadonlyMap<string, PlayerInput>): GameEvent[] {
+    const events: GameEvent[] = [];
+    this.tick++;
+
+    if (this.phase === 'lobby' || this.phase === 'finished') {
+      return events;
+    }
+
+    if (this.phase === 'countdown') {
+      this.countdownTimer -= dt;
+      const whole = Math.max(0, Math.ceil(this.countdownTimer));
+      if (whole !== this.lastCountdownWhole && whole > 0) {
+        this.lastCountdownWhole = whole;
+        events.push(this.emit('countdown', { value: whole }));
+      }
+      if (this.countdownTimer <= 0) {
+        this.phase = 'racing';
+        this.countdownTimer = 0;
+        events.push(this.emit('countdown', { value: 0 }));
+        // Starting line launch pop!
+        for (const r of this.racers) {
+          r.speed = BASE_CRUISE_SPEED * 0.72;
+          r.boostTimer = 0.65;
+        }
+      }
+      return events;
+    }
+
+    // Active Racing phase
+    this.raceElapsedMs += Math.round(dt * 1000);
+
+    // Tick respawning track props
+    for (let i = 0; i < this.crateCooldowns.length; i++) {
+      if (this.crateCooldowns[i]! > 0) {
+        this.crateCooldowns[i] = Math.max(0, this.crateCooldowns[i]! - dt);
+      }
+    }
+    for (let i = 0; i < this.pinataCooldowns.length; i++) {
+      if (this.pinataCooldowns[i]! > 0) {
+        this.pinataCooldowns[i] = Math.max(0, this.pinataCooldowns[i]! - dt);
+      }
+    }
+
+    // Clear incoming lock indicators (recomputed during projectile update)
+    for (const r of this.racers) {
+      r.incomingLock = false;
+    }
+
+    // Step each racer
+    for (const r of this.racers) {
+      const input = r.isBot || r.finished
+        ? this.computeBotInput(r)
+        : (humanInputs.get(r.id) ?? NEUTRAL_INPUT);
+      this.stepRacer(r, input, dt, events);
+    }
+
+    // Step projectiles (plasma bolts & homing Comet Coconuts)
+    this.stepProjectiles(dt, events);
+
+    // Step hazards (Sticky Jam Clouds)
+    this.stepHazards(dt, events);
+
+    // Gentle racer-to-racer bump separation
+    this.resolveRacerBumps();
+
+    // Update live rankings
+    this.updateRankings();
+
+    // Check race finish condition
+    const activeHumans = this.racers.filter((r) => !r.isBot && r.connected);
+    const finishedHumans = activeHumans.filter((r) => r.finished);
+
+    if (activeHumans.length > 0 && finishedHumans.length > 0 && this.firstHumanFinishMs === null) {
+      this.firstHumanFinishMs = this.raceElapsedMs;
+    }
+
+    const allHumansDone = activeHumans.length > 0 && finishedHumans.length === activeHumans.length;
+    const finishGraceExpired =
+      this.firstHumanFinishMs !== null && this.raceElapsedMs - this.firstHumanFinishMs >= 12000;
+    const allRacersDone = this.racers.every((r) => r.finished);
+
+    if (allRacersDone || allHumansDone || finishGraceExpired) {
+      // Assign projected finish times for any unfinished racers so podium table is complete
+      for (const r of this.racers) {
+        if (!r.finished) {
+          const remainingDist = Math.max(5, TOTAL_LAPS * this.track.length - r.totalProgress);
+          const estExtraMs = Math.round((remainingDist / Math.max(45, r.speed || BASE_CRUISE_SPEED)) * 1000);
+          r.finishTimeMs = this.raceElapsedMs + estExtraMs;
+          r.finished = true;
+        }
+      }
+      this.updateRankings();
+      this.phase = 'finished';
+    }
+
+    return events;
+  }
+
+  private emit(kind: GameEvent['kind'], extra: Omit<GameEvent, 'id' | 'kind'> = {}): GameEvent {
+    return {
+      id: this.nextEventId++,
+      kind,
+      ...extra,
+    };
+  }
+
+  private stepRacer(r: RacerState, input: PlayerInput, dt: number, events: GameEvent[]): void {
+    // Cooldowns & timers
+    r.boostTimer = Math.max(0, r.boostTimer - dt);
+    r.pepperTimer = Math.max(0, r.pepperTimer - dt);
+    r.rollTimer = Math.max(0, r.rollTimer - dt);
+    r.rollCooldown = Math.max(0, r.rollCooldown - dt);
+    r.fireCooldown = Math.max(0, r.fireCooldown - dt);
+    r.stunTimer = Math.max(0, r.stunTimer - dt);
+    r.jamTimer = Math.max(0, r.jamTimer - dt);
+
+    if (r.ringComboTimer > 0) {
+      r.ringComboTimer = Math.max(0, r.ringComboTimer - dt);
+      if (r.ringComboTimer === 0) r.ringCombo = 0;
+    }
+
+    // Item roulette lock-in
+    if (r.itemRouletteTimer > 0) {
+      r.itemRouletteTimer = Math.max(0, r.itemRouletteTimer - dt);
+      if (r.itemRouletteTimer === 0 && r.pendingItem) {
+        r.item = r.pendingItem;
+        r.pendingItem = null;
+        events.push(this.emit('item_ready', { racerId: r.id, item: r.item }));
+      }
+    }
+
+    // Recharge shields back to full after recovering from a shield-break stun
+    if (r.shields === 0 && r.stunTimer === 0) {
+      r.shields = MAX_SHIELDS;
+    }
+
+    // Decay per-racer ring & pad touch cooldowns
+    this.decayMapCooldowns(this.ringCooldownByRacer.get(r.id), dt);
+    this.decayMapCooldowns(this.padCooldownByRacer.get(r.id), dt);
+
+    const steer = r.stunTimer > 0 ? Math.sin(this.raceElapsedMs * 0.025) * 0.45 : input.steer;
+    const pitch = r.stunTimer > 0 ? 0 : input.pitch;
+
+    // Trigger Barrel Roll
+    if (input.roll && r.rollCooldown <= 0 && r.stunTimer <= 0 && !r.finished) {
+      r.rollTimer = ROLL_DURATION;
+      r.rollCooldown = ROLL_COOLDOWN;
+      r.rollDir = steer < -0.1 ? -1 : 1;
+      r.boostTimer = Math.max(r.boostTimer, 0.35);
+      events.push(
+        this.emit('roll', { racerId: r.id, s: r.s, lateral: r.lateral, altitude: r.altitude }),
+      );
+    }
+
+    // Trigger Twin Plasma Blaster
+    if (input.fire && r.fireCooldown <= 0 && r.stunTimer <= 0 && !r.finished) {
+      r.fireCooldown = FIRE_COOLDOWN;
+      this.spawnPlasmaBolt(r, events);
+    }
+
+    // Trigger Active Item
+    if (input.useItem && r.item && r.stunTimer <= 0 && !r.finished) {
+      this.activateItem(r, r.item, events);
+      r.item = null;
+    }
+
+    // Drift & Overdrive Boost mechanics
+    const wasDrifting = this.prevDriftByRacer.get(r.id) ?? false;
+    const wantsDrift = input.drift && r.stunTimer <= 0 && !r.finished;
+    const turningHard = Math.abs(steer) > 0.16;
+
+    let overdriveActive = false;
+    if (wantsDrift && (turningHard || r.driftDir !== 0)) {
+      if (r.driftDir === 0) {
+        r.driftDir = steer >= 0 ? 1 : -1;
+      }
+      r.driftCharge = Math.min(1.8, r.driftCharge + dt);
+      r.driftTier = r.driftCharge >= 1.15 ? 2 : r.driftCharge >= 0.45 ? 1 : 0;
+    } else {
+      if (wasDrifting && r.driftTier > 0) {
+        // Release Drift Mini-Turbo!
+        const bonusSec = r.driftTier === 2 ? 1.35 : 0.72;
+        const energyGain = r.driftTier === 2 ? 22 : 12;
+        r.boostTimer = Math.max(r.boostTimer, bonusSec);
+        r.boostEnergy = Math.min(100, r.boostEnergy + energyGain);
+        events.push(
+          this.emit('drift_boost', {
+            racerId: r.id,
+            value: r.driftTier,
+            s: r.s,
+            lateral: r.lateral,
+            altitude: r.altitude,
+          }),
+        );
+      }
+      r.driftDir = 0;
+      r.driftCharge = 0;
+      r.driftTier = 0;
+
+      // Holding Shift while going straight burns Overdrive bar smoothly
+      if (wantsDrift && r.boostEnergy >= 18) {
+        overdriveActive = true;
+        r.boostEnergy = Math.max(0, r.boostEnergy - dt * 36);
+      }
+    }
+    this.prevDriftByRacer.set(r.id, r.driftDir !== 0);
+
+    // Automatic surge celebration if boost energy hits 100
+    if (r.boostEnergy >= 100) {
+      r.boostEnergy = 45;
+      r.boostTimer = Math.max(r.boostTimer, 1.25);
+      events.push(
+        this.emit('drift_boost', {
+          racerId: r.id,
+          value: 2,
+          s: r.s,
+          lateral: r.lateral,
+          altitude: r.altitude,
+        }),
+      );
+    }
+
+    // Target forward speed calculation
+    const groundEffect = r.altitude < 3.4 ? 5.5 : 0;
+    const ringBonus = Math.min(14, r.ringCombo * 2.2);
+    let targetSpeed = BASE_CRUISE_SPEED + groundEffect + ringBonus;
+
+    if (r.driftDir !== 0) {
+      targetSpeed *= 0.94;
+    }
+    if (r.boostTimer > 0 || overdriveActive) {
+      targetSpeed = Math.max(targetSpeed, MAX_NORMAL_SPEED + BOOST_SPEED_BONUS);
+    }
+    if (r.pepperTimer > 0) {
+      targetSpeed = MAX_NORMAL_SPEED + PEPPER_SPEED_BONUS;
+    }
+    if (r.jamTimer > 0 && r.pepperTimer <= 0) {
+      targetSpeed *= 0.62;
+    }
+    if (r.stunTimer > 0) {
+      targetSpeed = MIN_STUN_SPEED;
+    }
+
+    // Mild friendly rubber-banding for AI bots so races stay competitive and exciting
+    if (r.isBot && !r.finished) {
+      const leadProgress = this.getLeadHumanProgress();
+      if (leadProgress !== null) {
+        const gap = leadProgress - r.totalProgress;
+        if (gap > 70) targetSpeed += Math.min(15, (gap - 70) * 0.1);
+        else if (gap < -90) targetSpeed -= Math.min(12, (-gap - 90) * 0.08);
+      }
+    }
+
+    const accel = targetSpeed > r.speed ? 48 : 34;
+    if (r.speed < targetSpeed) {
+      r.speed = Math.min(targetSpeed, r.speed + accel * dt);
+    } else {
+      r.speed = Math.max(targetSpeed, r.speed - accel * dt);
+    }
+
+    // Lateral velocity & smooth drift bite
+    const driftBias = r.driftDir !== 0 ? r.driftDir * 7.5 : 0;
+    const desiredLatVel = steer * MAX_LATERAL_SPEED + driftBias;
+    r.latVel += (desiredLatVel - r.latVel) * Math.min(1, dt * 10);
+    r.lateral += r.latVel * dt;
+
+    // Soft elastic boundary guidance (never clips out of world or gets stuck!)
+    if (r.lateral > TRACK_SOFT_WALL) {
+      const pen = r.lateral - TRACK_SOFT_WALL;
+      r.latVel -= pen * 34 * dt;
+      if (r.lateral > TRACK_HALF_WIDTH) {
+        r.lateral = TRACK_HALF_WIDTH;
+        r.latVel = Math.min(r.latVel, -5);
+      }
+    } else if (r.lateral < -TRACK_SOFT_WALL) {
+      const pen = -TRACK_SOFT_WALL - r.lateral;
+      r.latVel += pen * 34 * dt;
+      if (r.lateral < -TRACK_HALF_WIDTH) {
+        r.lateral = -TRACK_HALF_WIDTH;
+        r.latVel = Math.max(r.latVel, 5);
+      }
+    }
+
+    // Altitude control (W/Up climbs to aerial rings, S/Down dives to boost deck)
+    let desiredAltVel = pitch * MAX_ALTITUDE_SPEED;
+    if (Math.abs(pitch) < 0.05) {
+      // Gentle comfort spring only when very close to extremes
+      if (r.altitude > TRACK_MAX_ALTITUDE - 0.8) {
+        desiredAltVel = -2.2;
+      } else if (r.altitude < TRACK_MIN_ALTITUDE + 0.3) {
+        desiredAltVel = 1.5;
+      } else {
+        desiredAltVel = 0;
+      }
+    }
+    r.altVel += (desiredAltVel - r.altVel) * Math.min(1, dt * 9);
+    r.altitude = Math.max(
+      TRACK_MIN_ALTITUDE,
+      Math.min(TRACK_MAX_ALTITUDE, r.altitude + r.altVel * dt),
+    );
+
+    // Visual attitude angles for juicy kart animation
+    const targetBank = -steer * 0.52 - r.driftDir * 0.22;
+    r.bankAngle += (targetBank - r.bankAngle) * Math.min(1, dt * 11);
+    const targetHeading = steer * 0.24 + r.driftDir * 0.28;
+    r.headingOffset += (targetHeading - r.headingOffset) * Math.min(1, dt * 11);
+    const targetPitch = (r.altVel / MAX_ALTITUDE_SPEED) * 0.36;
+    r.pitchAngle += (targetPitch - r.pitchAngle) * Math.min(1, dt * 10);
+
+    // Advance forward along closed spline & track lap crossings
+    const prevS = r.s;
+    const ds = r.speed * dt;
+    const L = this.track.length;
+    const nextRawS = prevS + ds;
+    r.s = this.track.wrapS(nextRawS);
+
+    if (prevS > L * 0.72 && r.s < L * 0.28) {
+      r.lap += 1;
+      if (r.lap > 1 && r.lap <= TOTAL_LAPS) {
+        events.push(this.emit('lap', { racerId: r.id, value: r.lap }));
+      } else if (r.lap > TOTAL_LAPS && !r.finished) {
+        r.finished = true;
+        r.finishTimeMs = this.raceElapsedMs;
+        events.push(this.emit('finish', { racerId: r.id, value: r.finishTimeMs }));
+      }
+    }
+
+    r.totalProgress = r.lap === 0 ? r.s - L : (r.lap - 1) * L + r.s;
+
+    // Check track pickups & targets
+    if (!r.finished) {
+      this.checkTrackFeatures(r, events);
+    }
+  }
+
+  private checkTrackFeatures(r: RacerState, events: GameEvent[]): void {
+    // 1. Golden Boost Rings
+    let ringMap = this.ringCooldownByRacer.get(r.id);
+    if (!ringMap) {
+      ringMap = new Map();
+      this.ringCooldownByRacer.set(r.id, ringMap);
+    }
+    for (const ring of this.track.rings) {
+      if ((ringMap.get(ring.id) ?? 0) > 0) continue;
+      const ds = Math.abs(this.track.signedDeltaS(r.s, ring.s));
+      if (ds < 6.2) {
+        const dLat = r.lateral - ring.lateral;
+        const dAlt = r.altitude - ring.altitude;
+        if (Math.hypot(dLat, dAlt) <= ring.radius + 1.8) {
+          ringMap.set(ring.id, 3.0);
+          r.ringCombo += 1;
+          r.ringComboTimer = 4.8;
+          r.stats.rings += 1;
+          r.boostTimer = Math.max(r.boostTimer, 0.75);
+          r.boostEnergy = Math.min(100, r.boostEnergy + 22);
+          events.push(
+            this.emit('ring', {
+              racerId: r.id,
+              value: r.ringCombo,
+              s: ring.s,
+              lateral: ring.lateral,
+              altitude: ring.altitude,
+            }),
+          );
+        }
+      }
+    }
+
+    // 2. Checkered Deck Boost Pads
+    let padMap = this.padCooldownByRacer.get(r.id);
+    if (!padMap) {
+      padMap = new Map();
+      this.padCooldownByRacer.set(r.id, padMap);
+    }
+    if (r.altitude <= 4.0) {
+      for (const pad of this.track.boostPads) {
+        if ((padMap.get(pad.id) ?? 0) > 0) continue;
+        const ds = Math.abs(this.track.signedDeltaS(r.s, pad.s));
+        if (ds <= pad.length * 0.55 && Math.abs(r.lateral - pad.lateral) <= pad.width * 0.65) {
+          padMap.set(pad.id, 2.2);
+          r.boostTimer = Math.max(r.boostTimer, 1.05);
+          r.boostEnergy = Math.min(100, r.boostEnergy + 16);
+          events.push(
+            this.emit('pad', {
+              racerId: r.id,
+              s: pad.s,
+              lateral: pad.lateral,
+              altitude: 0.4,
+            }),
+          );
+        }
+      }
+    }
+
+    // 3. Mystery Item Crates
+    for (const crate of this.track.crates) {
+      if (this.crateCooldowns[crate.id]! > 0) continue;
+      const ds = Math.abs(this.track.signedDeltaS(r.s, crate.s));
+      if (ds < 5.0) {
+        const dLat = r.lateral - crate.lateral;
+        const dAlt = r.altitude - crate.altitude;
+        if (Math.hypot(dLat, dAlt) <= 3.6) {
+          this.crateCooldowns[crate.id] = CRATE_RESPAWN_SEC;
+          if (!r.item && r.itemRouletteTimer <= 0) {
+            r.pendingItem = this.rollWeightedItem(r.rank, this.racers.length);
+            r.itemRouletteTimer = 0.85;
+          } else {
+            r.boostEnergy = Math.min(100, r.boostEnergy + 14);
+          }
+          events.push(
+            this.emit('crate', {
+              racerId: r.id,
+              value: crate.id,
+              s: crate.s,
+              lateral: crate.lateral,
+              altitude: crate.altitude,
+            }),
+          );
+        }
+      }
+    }
+
+    // 4. Barrel-rolling directly through a Floating Piñata smashes it!
+    if (r.rollTimer > 0) {
+      for (const pinata of this.track.pinatas) {
+        if (this.pinataCooldowns[pinata.id]! > 0) continue;
+        const ds = Math.abs(this.track.signedDeltaS(r.s, pinata.s));
+        if (ds < 5.5 && Math.hypot(r.lateral - pinata.lateral, r.altitude - pinata.altitude) < 4.5) {
+          this.smashPinata(r, pinata.id, events);
+        }
+      }
+    }
+  }
+
+  private rollWeightedItem(rank: number, total: number): ItemId {
+    const roll = this.rng();
+    // Leader gets defensive/trap items more often; trailing racers get comeback boost/homing!
+    if (rank <= 1) {
+      if (roll < 0.38) return 'jam';
+      if (roll < 0.74) return 'shield';
+      if (roll < 0.9) return 'pepper';
+      return 'coconut';
+    }
+    if (rank >= Math.max(3, total - 1)) {
+      if (roll < 0.42) return 'pepper';
+      if (roll < 0.78) return 'coconut';
+      if (roll < 0.92) return 'shield';
+      return 'jam';
+    }
+    if (roll < 0.32) return 'coconut';
+    if (roll < 0.6) return 'pepper';
+    if (roll < 0.82) return 'shield';
+    return 'jam';
+  }
+
+  private spawnPlasmaBolt(shooter: RacerState, events: GameEvent[]): void {
+    const id = `bolt-${this.nextEntitySeq++}`;
+    this.projectiles.push({
+      id,
+      kind: 'bolt',
+      ownerId: shooter.id,
+      targetId: null,
+      s: this.track.wrapS(shooter.s + 4.5),
+      lateral: shooter.lateral,
+      altitude: shooter.altitude,
+      speed: Math.max(195, shooter.speed + 115),
+      ttl: 1.05,
+      deflected: false,
+    });
+    events.push(
+      this.emit('fire', {
+        racerId: shooter.id,
+        s: shooter.s,
+        lateral: shooter.lateral,
+        altitude: shooter.altitude,
+      }),
+    );
+  }
+
+  private activateItem(r: RacerState, item: ItemId, events: GameEvent[]): void {
+    switch (item) {
+      case 'coconut': {
+        // Pick the closest racer ahead along totalProgress
+        let bestTarget: RacerState | null = null;
+        let bestAhead = Infinity;
+        for (const other of this.racers) {
+          if (other.id === r.id || other.finished) continue;
+          const diff = other.totalProgress - r.totalProgress;
+          if (diff > 3 && diff < bestAhead) {
+            bestAhead = diff;
+            bestTarget = other;
+          }
+        }
+        const id = `coco-${this.nextEntitySeq++}`;
+        this.projectiles.push({
+          id,
+          kind: 'coconut',
+          ownerId: r.id,
+          targetId: bestTarget ? bestTarget.id : null,
+          s: this.track.wrapS(r.s + 5.5),
+          lateral: r.lateral,
+          altitude: r.altitude,
+          speed: Math.max(138, r.speed + 52),
+          ttl: 5.2,
+          deflected: false,
+        });
+        events.push(
+          this.emit('coconut_launch', {
+            racerId: r.id,
+            targetId: bestTarget?.id,
+            s: r.s,
+            lateral: r.lateral,
+            altitude: r.altitude,
+          }),
+        );
+        break;
+      }
+      case 'pepper': {
+        r.pepperTimer = 2.7;
+        r.boostTimer = Math.max(r.boostTimer, 2.7);
+        r.jamTimer = 0;
+        r.boostEnergy = Math.min(100, r.boostEnergy + 30);
+        events.push(
+          this.emit('pepper', {
+            racerId: r.id,
+            s: r.s,
+            lateral: r.lateral,
+            altitude: r.altitude,
+          }),
+        );
+        break;
+      }
+      case 'shield': {
+        r.shields = MAX_SHIELDS;
+        events.push(
+          this.emit('shield_wave', {
+            racerId: r.id,
+            s: r.s,
+            lateral: r.lateral,
+            altitude: r.altitude,
+          }),
+        );
+        // Radial shockwave blasts nearby rivals!
+        for (const other of this.racers) {
+          if (other.id === r.id || other.finished) continue;
+          const ds = this.track.signedDeltaS(r.s, other.s);
+          const dLat = other.lateral - r.lateral;
+          const dAlt = other.altitude - r.altitude;
+          const dist = Math.hypot(ds, dLat, dAlt);
+          if (dist <= 24) {
+            if (other.rollTimer > 0) {
+              other.stats.deflections += 1;
+              other.boostTimer = Math.max(other.boostTimer, 0.7);
+              events.push(
+                this.emit('deflect', {
+                  racerId: other.id,
+                  targetId: r.id,
+                  s: other.s,
+                  lateral: other.lateral,
+                  altitude: other.altitude,
+                }),
+              );
+            } else {
+              other.latVel += (dLat >= 0 ? 1 : -1) * 24;
+              other.stunTimer = Math.max(other.stunTimer, 1.05);
+              other.speed = Math.min(other.speed, MIN_STUN_SPEED + 8);
+              r.stats.hits += 1;
+              events.push(
+                this.emit('hit', {
+                  racerId: r.id,
+                  targetId: other.id,
+                  s: other.s,
+                  lateral: other.lateral,
+                  altitude: other.altitude,
+                }),
+              );
+            }
+          }
+        }
+        break;
+      }
+      case 'jam': {
+        const id = `jam-${this.nextEntitySeq++}`;
+        this.hazards.push({
+          id,
+          kind: 'jam',
+          ownerId: r.id,
+          s: this.track.wrapS(r.s - 9),
+          lateral: r.lateral,
+          altitude: r.altitude,
+          radius: 4.8,
+          ttl: 14,
+        });
+        events.push(
+          this.emit('jam_drop', {
+            racerId: r.id,
+            s: this.track.wrapS(r.s - 9),
+            lateral: r.lateral,
+            altitude: r.altitude,
+          }),
+        );
+        break;
+      }
+    }
+  }
+
+  private stepProjectiles(dt: number, events: GameEvent[]): void {
+    const alive: ProjectileState[] = [];
+
+    for (const p of this.projectiles) {
+      p.ttl -= dt;
+      if (p.ttl <= 0) continue;
+
+      p.s = this.track.wrapS(p.s + p.speed * dt);
+
+      if (p.deflected) {
+        // Deflected projectiles veer harmlessly outward & upward
+        p.lateral += (p.lateral >= 0 ? 1 : -1) * 28 * dt;
+        p.altitude += 14 * dt;
+        alive.push(p);
+        continue;
+      }
+
+      if (p.kind === 'coconut') {
+        // Homing guidance toward locked target
+        let target = p.targetId ? this.racers.find((x) => x.id === p.targetId && !x.finished) : null;
+        if (!target) {
+          // Acquire nearest rival ahead if original target finished
+          let bestDs = 160;
+          for (const cand of this.racers) {
+            if (cand.id === p.ownerId || cand.finished) continue;
+            const ds = this.track.signedDeltaS(p.s, cand.s);
+            if (ds > 0 && ds < bestDs) {
+              bestDs = ds;
+              target = cand;
+            }
+          }
+          p.targetId = target ? target.id : null;
+        }
+        if (target) {
+          const ds = this.track.signedDeltaS(p.s, target.s);
+          if (ds > -6 && ds < 145) {
+            target.incomingLock = true;
+          }
+          p.lateral += (target.lateral - p.lateral) * Math.min(1, dt * 6.5);
+          p.altitude += (target.altitude - p.altitude) * Math.min(1, dt * 6.5);
+        }
+      } else {
+        // Mild aim-assist on plasma bolts toward rival or piñata in tight forward cone
+        let bestLat: number | null = null;
+        let bestAlt: number | null = null;
+        let bestScore = 110;
+        for (const cand of this.racers) {
+          if (cand.id === p.ownerId || cand.finished) continue;
+          const ds = this.track.signedDeltaS(p.s, cand.s);
+          if (ds > 2 && ds < bestScore) {
+            const dCross = Math.hypot(cand.lateral - p.lateral, cand.altitude - p.altitude);
+            if (dCross < 6.5) {
+              bestScore = ds;
+              bestLat = cand.lateral;
+              bestAlt = cand.altitude;
+            }
+          }
+        }
+        if (bestLat === null) {
+          for (const pin of this.track.pinatas) {
+            if (this.pinataCooldowns[pin.id]! > 0) continue;
+            const ds = this.track.signedDeltaS(p.s, pin.s);
+            if (ds > 2 && ds < bestScore) {
+              const dCross = Math.hypot(pin.lateral - p.lateral, pin.altitude - p.altitude);
+              if (dCross < 6.8) {
+                bestScore = ds;
+                bestLat = pin.lateral;
+                bestAlt = pin.altitude;
+              }
+            }
+          }
+        }
+        if (bestLat !== null && bestAlt !== null) {
+          p.lateral += (bestLat - p.lateral) * Math.min(1, dt * 4.2);
+          p.altitude += (bestAlt - p.altitude) * Math.min(1, dt * 4.2);
+        }
+      }
+
+      // Check collision with floating piñatas
+      let consumed = false;
+      for (const pin of this.track.pinatas) {
+        if (this.pinataCooldowns[pin.id]! > 0) continue;
+        const ds = Math.abs(this.track.signedDeltaS(p.s, pin.s));
+        if (ds < 7.5 && Math.hypot(p.lateral - pin.lateral, p.altitude - pin.altitude) < 4.5) {
+          const shooter = this.racers.find((x) => x.id === p.ownerId);
+          if (shooter) {
+            this.smashPinata(shooter, pin.id, events);
+          }
+          consumed = true;
+          break;
+        }
+      }
+      if (consumed) continue;
+
+      // Check collision with rival racers
+      for (const target of this.racers) {
+        if (target.id === p.ownerId || target.finished) continue;
+        const ds = Math.abs(this.track.signedDeltaS(p.s, target.s));
+        const hitRadius = p.kind === 'coconut' ? 4.4 : 3.6;
+        const sWindow = p.kind === 'coconut' ? 7.0 : 8.5;
+        if (ds < sWindow && Math.hypot(p.lateral - target.lateral, p.altitude - target.altitude) < hitRadius) {
+          if (target.rollTimer > 0) {
+            // BARREL ROLL DEFLECTION!
+            p.deflected = true;
+            p.ttl = Math.min(p.ttl, 0.45);
+            target.stats.deflections += 1;
+            target.boostEnergy = Math.min(100, target.boostEnergy + 26);
+            target.boostTimer = Math.max(target.boostTimer, 0.9);
+            events.push(
+              this.emit('deflect', {
+                racerId: target.id,
+                targetId: p.ownerId,
+                s: target.s,
+                lateral: target.lateral,
+                altitude: target.altitude,
+              }),
+            );
+            alive.push(p);
+          } else {
+            const attacker = this.racers.find((x) => x.id === p.ownerId);
+            if (attacker) attacker.stats.hits += 1;
+
+            if (p.kind === 'coconut') {
+              target.shields = Math.max(0, target.shields - 2);
+              target.stunTimer = Math.max(target.stunTimer, 1.3);
+              target.speed = MIN_STUN_SPEED;
+              target.ringCombo = 0;
+            } else {
+              target.shields = Math.max(0, target.shields - 1);
+              if (target.shields === 0) {
+                target.stunTimer = Math.max(target.stunTimer, 1.05);
+                target.speed = MIN_STUN_SPEED;
+                target.ringCombo = 0;
+              } else {
+                target.speed = Math.max(MIN_STUN_SPEED + 12, target.speed - 14);
+              }
+            }
+            events.push(
+              this.emit('hit', {
+                racerId: p.ownerId,
+                targetId: target.id,
+                value: p.kind === 'coconut' ? 2 : 1,
+                s: target.s,
+                lateral: target.lateral,
+                altitude: target.altitude,
+              }),
+            );
+          }
+          consumed = true;
+          break;
+        }
+      }
+
+      if (!consumed) {
+        alive.push(p);
+      }
+    }
+
+    this.projectiles = alive;
+  }
+
+  private stepHazards(dt: number, events: GameEvent[]): void {
+    const alive: HazardState[] = [];
+    for (const h of this.hazards) {
+      h.ttl -= dt;
+      if (h.ttl <= 0) continue;
+
+      let triggered = false;
+      for (const r of this.racers) {
+        if (r.finished) continue;
+        // Grace period so owner doesn't hit their own fresh drop
+        if (r.id === h.ownerId && h.ttl > 12.2) continue;
+        const ds = Math.abs(this.track.signedDeltaS(r.s, h.s));
+        if (ds < h.radius + 1.8 && Math.hypot(r.lateral - h.lateral, r.altitude - h.altitude) < h.radius + 1.2) {
+          if (r.pepperTimer <= 0 && r.rollTimer <= 0) {
+            r.jamTimer = 2.2;
+            r.speed = Math.max(MIN_STUN_SPEED + 6, r.speed * 0.65);
+            const owner = this.racers.find((x) => x.id === h.ownerId);
+            if (owner && owner.id !== r.id) owner.stats.hits += 1;
+            events.push(
+              this.emit('jam_hit', {
+                racerId: h.ownerId,
+                targetId: r.id,
+                s: h.s,
+                lateral: h.lateral,
+                altitude: h.altitude,
+              }),
+            );
+          }
+          triggered = true;
+          break;
+        }
+      }
+
+      if (!triggered) alive.push(h);
+    }
+    this.hazards = alive;
+  }
+
+  private smashPinata(r: RacerState, pinataId: number, events: GameEvent[]): void {
+    const pin = this.track.pinatas[pinataId];
+    if (!pin) return;
+    this.pinataCooldowns[pinataId] = PINATA_RESPAWN_SEC;
+    r.stats.pinatas += 1;
+    r.stats.hits += 1;
+    r.boostEnergy = Math.min(100, r.boostEnergy + 18);
+    r.boostTimer = Math.max(r.boostTimer, 0.85);
+    events.push(
+      this.emit('pinata', {
+        racerId: r.id,
+        value: pinataId,
+        s: pin.s,
+        lateral: pin.lateral,
+        altitude: pin.altitude,
+      }),
+    );
+  }
+
+  private resolveRacerBumps(): void {
+    for (let i = 0; i < this.racers.length; i++) {
+      for (let j = i + 1; j < this.racers.length; j++) {
+        const a = this.racers[i]!;
+        const b = this.racers[j]!;
+        const ds = Math.abs(this.track.signedDeltaS(a.s, b.s));
+        if (ds < 4.2) {
+          const dLat = b.lateral - a.lateral;
+          const dAlt = b.altitude - a.altitude;
+          const dist = Math.hypot(dLat, dAlt);
+          if (dist < 3.4) {
+            const push = (3.4 - dist) * 0.5;
+            const nx = dist > 0.01 ? dLat / dist : 1;
+            a.lateral -= nx * push;
+            b.lateral += nx * push;
+          }
+        }
+      }
+    }
+  }
+
+  private updateRankings(): void {
+    const sorted = [...this.racers].sort((a, b) => {
+      if (a.finished && b.finished) {
+        return (a.finishTimeMs ?? Infinity) - (b.finishTimeMs ?? Infinity);
+      }
+      if (a.finished) return -1;
+      if (b.finished) return 1;
+      return b.totalProgress - a.totalProgress;
+    });
+    sorted.forEach((r, idx) => {
+      r.rank = idx + 1;
+    });
+  }
+
+  private getLeadHumanProgress(): number | null {
+    let best: number | null = null;
+    for (const r of this.racers) {
+      if (!r.isBot && r.connected) {
+        if (best === null || r.totalProgress > best) best = r.totalProgress;
+      }
+    }
+    return best;
+  }
+
+  private computeBotInput(bot: RacerState): PlayerInput {
+    // Pick nearest upcoming attractive target (ring, crate, or boost pad)
+    let targetLat = Math.sin(bot.s * 0.015 + bot.rank * 1.4) * 6;
+    let targetAlt = TRACK_CRUISE_ALTITUDE + 0.6;
+    let bestDist = 115;
+
+    for (const ring of this.track.rings) {
+      const ds = this.track.signedDeltaS(bot.s, ring.s);
+      if (ds > 8 && ds < bestDist) {
+        bestDist = ds;
+        targetLat = ring.lateral;
+        targetAlt = ring.altitude;
+      }
+    }
+
+    if (!bot.item && bot.itemRouletteTimer <= 0) {
+      for (const crate of this.track.crates) {
+        if (this.crateCooldowns[crate.id]! > 0) continue;
+        const ds = this.track.signedDeltaS(bot.s, crate.s);
+        if (ds > 6 && ds < Math.min(bestDist, 75)) {
+          bestDist = ds;
+          targetLat = crate.lateral;
+          targetAlt = crate.altitude;
+        }
+      }
+    }
+
+    // Steer around Sticky Jam Clouds ahead
+    for (const h of this.hazards) {
+      const ds = this.track.signedDeltaS(bot.s, h.s);
+      if (ds > 2 && ds < 55 && Math.abs(h.lateral - bot.lateral) < 6) {
+        targetLat = h.lateral >= 0 ? -9 : 9;
+      }
+    }
+
+    const latErr = targetLat - bot.lateral;
+    const altErr = targetAlt - bot.altitude;
+    const steer = Math.max(-1, Math.min(1, latErr * 0.14));
+    const pitch = Math.max(-1, Math.min(1, altErr * 0.35));
+
+    const frame = this.track.sampleAt(bot.s);
+    const drift = Math.abs(frame.curvature) > 0.11 && Math.abs(steer) > 0.28;
+
+    // Fire blaster when rival or piñata is roughly ahead
+    let fire = false;
+    if (bot.fireCooldown <= 0 && this.rng() < 0.22) {
+      for (const other of this.racers) {
+        if (other.id === bot.id || other.finished) continue;
+        const ds = this.track.signedDeltaS(bot.s, other.s);
+        if (ds > 10 && ds < 85 && Math.abs(other.lateral - bot.lateral) < 5.5) {
+          fire = true;
+          break;
+        }
+      }
+    }
+
+    // Barrel roll defensively if locked on by incoming Comet Coconut
+    const roll = bot.incomingLock && bot.rollCooldown <= 0 && this.rng() < 0.28;
+
+    // Use active item smartly
+    let useItem = false;
+    if (bot.item) {
+      if (bot.item === 'pepper' || bot.item === 'coconut') {
+        useItem = this.rng() < 0.12;
+      } else if (bot.item === 'jam') {
+        useItem = this.rng() < 0.08;
+      } else if (bot.item === 'shield') {
+        const rivalNear = this.racers.some(
+          (o) => o.id !== bot.id && Math.abs(this.track.signedDeltaS(bot.s, o.s)) < 20,
+        );
+        useItem = rivalNear || bot.shields < MAX_SHIELDS;
+      }
+    }
+
+    return {
+      seq: this.tick,
+      steer,
+      pitch,
+      drift,
+      fire,
+      roll,
+      useItem,
+    };
+  }
+
+  private decayMapCooldowns(map: Map<number, number> | undefined, dt: number): void {
+    if (!map) return;
+    for (const [k, v] of map.entries()) {
+      const next = v - dt;
+      if (next <= 0) map.delete(k);
+      else map.set(k, next);
+    }
+  }
+
+  toSnapshot(events: GameEvent[]): RaceSnapshotPayload {
+    const inactiveCrates: number[] = [];
+    for (let i = 0; i < this.crateCooldowns.length; i++) {
+      if (this.crateCooldowns[i]! > 0) inactiveCrates.push(i);
+    }
+    const inactivePinatas: number[] = [];
+    for (let i = 0; i < this.pinataCooldowns.length; i++) {
+      if (this.pinataCooldowns[i]! > 0) inactivePinatas.push(i);
+    }
+
+    const racers: SnapshotRacer[] = this.racers.map((r) => ({
+      id: r.id,
+      name: r.name,
+      pilot: r.pilot,
+      isBot: r.isBot,
+      s: Math.round(r.s * 100) / 100,
+      lateral: Math.round(r.lateral * 100) / 100,
+      altitude: Math.round(r.altitude * 100) / 100,
+      speed: Math.round(r.speed * 10) / 10,
+      headingOffset: Math.round(r.headingOffset * 1000) / 1000,
+      bankAngle: Math.round(r.bankAngle * 1000) / 1000,
+      pitchAngle: Math.round(r.pitchAngle * 1000) / 1000,
+      lap: r.lap,
+      rank: r.rank,
+      finished: r.finished,
+      finishTimeMs: r.finishTimeMs,
+      shields: r.shields,
+      boostEnergy: Math.round(r.boostEnergy),
+      boostTimer: Math.round(r.boostTimer * 100) / 100,
+      pepperTimer: Math.round(r.pepperTimer * 100) / 100,
+      driftDir: r.driftDir,
+      driftTier: r.driftTier,
+      rollTimer: Math.round(r.rollTimer * 100) / 100,
+      rollDir: r.rollDir,
+      rollCooldown: Math.round(r.rollCooldown * 100) / 100,
+      stunTimer: Math.round(r.stunTimer * 100) / 100,
+      jamTimer: Math.round(r.jamTimer * 100) / 100,
+      ringCombo: r.ringCombo,
+      item: r.item,
+      itemRouletteTimer: Math.round(r.itemRouletteTimer * 100) / 100,
+      incomingLock: r.incomingLock,
+      stats: { ...r.stats },
+    }));
+
+    return {
+      tick: this.tick,
+      serverTime: Date.now(),
+      phase: this.phase,
+      countdownSec: Math.ceil(this.countdownTimer),
+      raceElapsedMs: this.raceElapsedMs,
+      racers,
+      projectiles: this.projectiles.map((p) => ({
+        ...p,
+        s: Math.round(p.s * 100) / 100,
+        lateral: Math.round(p.lateral * 100) / 100,
+        altitude: Math.round(p.altitude * 100) / 100,
+      })),
+      hazards: this.hazards.map((h) => ({ ...h })),
+      inactiveCrates,
+      inactivePinatas,
+      events,
+    };
+  }
+}

@@ -1,5 +1,15 @@
 import type { PlayerInput } from '../shared/types.js';
 
+/** Short, guarded haptic tap (no-op on iOS Safari, which has no Vibration API). */
+export function hapticTap(ms = 12): void {
+  try {
+    const nav = navigator as Navigator & { vibrate?: (pattern: number | number[]) => boolean };
+    if (typeof nav.vibrate === 'function') nav.vibrate(ms);
+  } catch {
+    // ignore unsupported / blocked vibration
+  }
+}
+
 export class InputController {
   private keys = new Set<string>();
   private mouseFire = false;
@@ -31,17 +41,23 @@ export class InputController {
     canvasEl.addEventListener('mousedown', this.handleMouseDown);
     window.addEventListener('mouseup', this.handleMouseUp);
     canvasEl.addEventListener('contextmenu', this.handleContextMenu);
+
+    // iPhone Safari hardening: unlock audio on the very first touch anywhere,
+    // and block pinch / double-tap zoom + long-press callouts on the game surface.
+    window.addEventListener('pointerdown', this.handleAnyGesture, { passive: true, capture: true });
+    window.addEventListener('touchstart', this.handleAnyGesture, { passive: true, capture: true });
+    window.addEventListener('keydown', this.handleAnyGesture, { passive: true, capture: true });
+    document.addEventListener('gesturestart', this.preventGesture, { passive: false } as AddEventListenerOptions);
+    document.addEventListener('gesturechange', this.preventGesture, { passive: false } as AddEventListenerOptions);
+    document.addEventListener('dblclick', this.preventGesture, { passive: false });
+    document.addEventListener('visibilitychange', this.handleVisibility);
+    window.addEventListener('pagehide', this.handleBlur);
   }
 
   setEnabled(enabled: boolean): void {
     this.enabled = enabled;
     if (!enabled) {
-      this.keys.clear();
-      this.mouseFire = false;
-      this.touchSteer = 0;
-      this.touchPitch = 0;
-      this.touchDrift = false;
-      this.touchFire = false;
+      this.resetAllInputs();
     }
   }
 
@@ -103,11 +119,38 @@ export class InputController {
     };
   }
 
+  private resetAllInputs(): void {
+    this.keys.clear();
+    this.mouseFire = false;
+    this.touchSteer = 0;
+    this.touchPitch = 0;
+    this.touchDrift = false;
+    this.touchFire = false;
+    this.latchedRoll = false;
+    this.latchedItem = false;
+  }
+
   private isTypingInField(target: EventTarget | null): boolean {
     if (!(target instanceof HTMLElement)) return false;
     const tag = target.tagName;
     return tag === 'INPUT' || tag === 'TEXTAREA' || target.isContentEditable;
   }
+
+  private handleAnyGesture = (): void => {
+    this.onFirstGesture();
+  };
+
+  private preventGesture = (e: Event): void => {
+    const target = e.target;
+    if (target instanceof HTMLElement && this.isTypingInField(target)) return;
+    if (e.cancelable) e.preventDefault();
+  };
+
+  private handleVisibility = (): void => {
+    if (document.visibilityState === 'hidden') {
+      this.resetAllInputs();
+    }
+  };
 
   private handleKeyDown = (e: KeyboardEvent): void => {
     this.onFirstGesture();
@@ -153,6 +196,8 @@ export class InputController {
   private handleBlur = (): void => {
     this.keys.clear();
     this.mouseFire = false;
+    this.touchDrift = false;
+    this.touchFire = false;
   };
 
   private handleMouseDown = (e: MouseEvent): void => {
@@ -182,5 +227,13 @@ export class InputController {
     this.canvasEl.removeEventListener('mousedown', this.handleMouseDown);
     window.removeEventListener('mouseup', this.handleMouseUp);
     this.canvasEl.removeEventListener('contextmenu', this.handleContextMenu);
+    window.removeEventListener('pointerdown', this.handleAnyGesture, { capture: true } as EventListenerOptions);
+    window.removeEventListener('touchstart', this.handleAnyGesture, { capture: true } as EventListenerOptions);
+    window.removeEventListener('keydown', this.handleAnyGesture, { capture: true } as EventListenerOptions);
+    document.removeEventListener('gesturestart', this.preventGesture);
+    document.removeEventListener('gesturechange', this.preventGesture);
+    document.removeEventListener('dblclick', this.preventGesture);
+    document.removeEventListener('visibilitychange', this.handleVisibility);
+    window.removeEventListener('pagehide', this.handleBlur);
   }
 }

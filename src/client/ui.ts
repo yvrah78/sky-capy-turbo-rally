@@ -7,7 +7,17 @@ import type {
   RoomStatePayload,
   SnapshotRacer,
 } from '../shared/types.js';
-import { formatOrdinal, formatTimeMs, I18N, type Lang } from './i18n.js';
+import {
+  detectInitialLang,
+  formatOrdinal,
+  formatTimeMs,
+  I18N,
+  PREF_KEYS,
+  readPref,
+  writePref,
+  type Lang,
+} from './i18n.js';
+import { hapticTap } from './controls.js';
 import type { ConnectionStatus } from './network.js';
 
 export interface UIActions {
@@ -57,10 +67,10 @@ export class GameUI {
   private readonly actions: UIActions;
   private readonly track: SkyTrack;
 
-  private lang: Lang = 'en';
-  private muted = false;
+  private lang: Lang = detectInitialLang();
+  private muted = readPref(PREF_KEYS.muted) === '1';
   private selectedPilot: PilotId = 'capy';
-  private callsign = 'SkyCapy';
+  private callsign = GameUI.loadCallsign();
   private inviteCodePrefill: string | null = null;
   private localPlayerId: string | null = null;
   private currentRoom: RoomStatePayload | null = null;
@@ -83,6 +93,18 @@ export class GameUI {
   private hudPosVal!: HTMLElement;
   private hudPosTotal!: HTMLElement;
   private hudLapVal!: HTMLElement;
+  private hudLapLabel!: HTMLElement;
+  private posCard!: HTMLElement;
+  private boostOuter!: HTMLElement;
+  private hudDriftPill!: HTMLElement;
+  private shareToast!: HTMLElement;
+  private shareToastTimer: number | null = null;
+  private hudLeaveBtn!: HTMLButtonElement;
+  private hudControlsHint!: HTMLElement;
+  private touchLabels: { node: HTMLElement; key: 'btnRoll' | 'btnItem' | 'btnDrift' | 'btnFire' }[] = [];
+  private lastRank: number | null = null;
+  private lastLap: number | null = null;
+  private lastBoosting = false;
   private hudComboPill!: HTMLElement;
   private hudCountdown!: HTMLElement;
   private hudIncoming!: HTMLElement;
@@ -103,11 +125,18 @@ export class GameUI {
   private lobbyMuteBtn!: HTMLButtonElement;
   private lobbyLangBtn!: HTMLButtonElement;
 
+  private static loadCallsign(): string {
+    const stored = readPref(PREF_KEYS.callsign);
+    if (stored === null) return 'SkyCapy';
+    return stored.slice(0, MAX_DISPLAY_NAME_LENGTH);
+  }
+
   constructor(root: HTMLElement, actions: UIActions, inviteCode: string | null, track: SkyTrack = DEFAULT_TRACK) {
     this.root = root;
     this.actions = actions;
     this.track = track;
     this.inviteCodePrefill = inviteCode;
+    document.documentElement.lang = this.lang;
 
     // Connection status banner (especially helpful on Render free-tier cold starts)
     this.connBanner = el('div', 'conn-banner hidden');
@@ -130,6 +159,7 @@ export class GameUI {
     this.lobbyMuteBtn.dataset.testid = 'mute-toggle';
     this.lobbyMuteBtn.addEventListener('click', () => {
       this.muted = this.actions.onToggleMute();
+      writePref(PREF_KEYS.muted, this.muted ? '1' : '0');
       this.syncUtilityLabels();
     });
 
@@ -150,6 +180,14 @@ export class GameUI {
     // Podium layer
     this.podiumLayer = el('div', 'podium-layer hidden');
     this.root.appendChild(this.podiumLayer);
+
+    // Share / copy confirmation toast
+    this.shareToast = el('div', 'share-toast hidden');
+    this.shareToast.setAttribute('role', 'status');
+    this.shareToast.setAttribute('aria-live', 'polite');
+    this.root.appendChild(this.shareToast);
+
+    this.syncUtilityLabels();
 
     this.renderLobby();
     this.setConnectionStatus('connecting');
@@ -192,7 +230,8 @@ export class GameUI {
   showHudToast(text: string, accent = '#ffe066'): void {
     this.hudEventToast.textContent = text;
     this.hudEventToast.style.borderColor = accent;
-    this.hudEventToast.style.color = accent;
+    // Warm glass toast: keep text dark ink for readability; accent drives the border only.
+    this.hudEventToast.style.color = '';
     this.hudEventToast.classList.remove('hidden');
     if (this.toastTimer !== null) clearTimeout(this.toastTimer);
     this.toastTimer = window.setTimeout(() => {
@@ -206,6 +245,12 @@ export class GameUI {
 
   setRoomState(room: RoomStatePayload | null): void {
     this.currentRoom = room;
+    if (!room || room.phase === 'lobby') {
+      this.lastRank = null;
+      this.lastLap = null;
+      this.lastBoosting = false;
+      document.documentElement.dataset.scRace = '0';
+    }
     if (!room) {
       this.topUtilityBar.classList.remove('hidden');
       this.lobbyLayer.classList.remove('hidden');
@@ -267,10 +312,42 @@ export class GameUI {
       snapshot.racers[0];
     if (!local) return;
 
-    this.hudPosVal.textContent = formatOrdinal(local.rank, this.lang);
+    const ordinal = formatOrdinal(local.rank, this.lang);
+    if (this.hudPosVal.textContent !== ordinal) {
+      this.hudPosVal.textContent = ordinal;
+    }
+    if (this.lastRank !== null && this.lastRank !== local.rank && snapshot.phase === 'racing') {
+      this.popElement(this.posCard, local.rank < this.lastRank ? 'pop-up' : 'pop-down');
+    }
+    this.lastRank = local.rank;
     this.hudPosTotal.textContent = `/ ${snapshot.racers.length}`;
     const displayLap = Math.max(1, Math.min(TOTAL_LAPS, local.lap || 1));
     this.hudLapVal.textContent = `${displayLap} / ${TOTAL_LAPS}`;
+    this.hudLapLabel.textContent = this.t.lap;
+
+    // Lap change callout (LAP 2!). The final lap has its own toast from main.ts.
+    if (
+      this.lastLap !== null &&
+      displayLap > this.lastLap &&
+      displayLap < TOTAL_LAPS &&
+      snapshot.phase === 'racing'
+    ) {
+      this.showHudToast(`${this.t.lapCallout} ${displayLap}!`, '#7efce8');
+    }
+    this.lastLap = displayLap;
+
+    // Drift tier pill
+    const tier = local.driftTier;
+    if (tier > 0 && local.driftDir !== 0) {
+      this.hudDriftPill.textContent =
+        tier >= 3 ? this.t.driftTier3 : tier >= 2 ? this.t.driftTier2 : this.t.driftTier1;
+      this.hudDriftPill.classList.remove('hidden');
+      this.hudDriftPill.classList.toggle('tier-3', tier >= 3);
+      this.hudDriftPill.classList.toggle('tier-2', tier === 2);
+      this.hudDriftPill.classList.toggle('tier-1', tier < 2);
+    } else {
+      this.hudDriftPill.classList.add('hidden');
+    }
 
     if (local.ringCombo > 0) {
       this.hudComboPill.textContent = `x${local.ringCombo} ${this.t.ringChain}`;
@@ -299,14 +376,27 @@ export class GameUI {
     // Boost / Overdrive bar
     const boostPct = Math.max(0, Math.min(100, local.boostEnergy));
     this.hudBoostFill.style.width = `${boostPct}%`;
-    this.hudBoostFill.classList.toggle('overdrive-hot', local.pepperTimer > 0 || local.boostTimer > 0);
+    const boosting = local.pepperTimer > 0 || local.boostTimer > 0;
+    this.hudBoostFill.classList.toggle('overdrive-hot', boosting);
+    this.boostOuter.classList.toggle('is-full', boostPct >= 99 && !boosting);
+    this.boostOuter.classList.toggle('is-surging', boosting);
+    if (boosting && !this.lastBoosting && snapshot.phase === 'racing') {
+      this.showHudToast(this.t.boostCallout, '#ffd54f');
+    }
+    this.lastBoosting = boosting;
+
+    // Publish drive state for the audio engine hum (read by audio.ts, same workstream)
+    const ds = document.documentElement.dataset;
+    ds.scSpeed = String(Math.round(local.speed));
+    ds.scBoost = boosting ? '1' : '0';
+    ds.scRace = snapshot.phase === 'racing' ? '1' : '0';
 
     // Barrel Roll ready indicator
     if (local.rollCooldown <= 0) {
       this.hudRollTag.textContent = this.t.rollReady;
       this.hudRollTag.classList.add('ready');
     } else {
-      this.hudRollTag.textContent = `ROLL ${local.rollCooldown.toFixed(1)}s`;
+      this.hudRollTag.textContent = `${this.t.rollCooling} ${local.rollCooldown.toFixed(1)}s`;
       this.hudRollTag.classList.remove('ready');
     }
 
@@ -341,6 +431,12 @@ export class GameUI {
 
   private toggleLang(): void {
     this.lang = this.lang === 'en' ? 'es' : 'en';
+    writePref(PREF_KEYS.lang, this.lang);
+    document.documentElement.lang = this.lang;
+    for (const t of this.touchLabels) t.node.textContent = this.t[t.key];
+    this.hudControlsHint.textContent = this.controlsHintText();
+    this.hudLeaveBtn.textContent = this.t.leaveRoom;
+    if (this.lastRank !== null) this.hudPosVal.textContent = formatOrdinal(this.lastRank, this.lang);
     this.syncUtilityLabels();
     this.setConnectionStatus(this.connStatus);
     if (!this.lobbyLayer.classList.contains('hidden')) {
@@ -362,8 +458,74 @@ export class GameUI {
     this.hudLangBtn.textContent = this.lang === 'en' ? 'EN / ES' : 'ES / EN';
   }
 
+  private controlsHintText(): string {
+    const coarse =
+      typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches;
+    return coarse ? this.t.controlsTouch : this.t.controlsShort;
+  }
+
+  /** Room codes are restricted to A-Z0-9 before they ever reach a URL. */
+  private safeRoomCode(code: string): string {
+    return code.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6);
+  }
+
+  private inviteUrl(code: string): string {
+    return `${window.location.origin}/?room=${encodeURIComponent(this.safeRoomCode(code))}`;
+  }
+
+  private showShareToast(text: string): void {
+    this.shareToast.textContent = text;
+    this.shareToast.classList.remove('hidden');
+    if (this.shareToastTimer !== null) clearTimeout(this.shareToastTimer);
+    this.shareToastTimer = window.setTimeout(() => {
+      this.shareToast.classList.add('hidden');
+    }, 2200);
+  }
+
+  private popElement(node: HTMLElement, cls: string): void {
+    node.classList.remove('pop-up', 'pop-down');
+    // force reflow so the animation restarts on consecutive changes
+    void node.offsetWidth;
+    node.classList.add(cls);
+    window.setTimeout(() => node.classList.remove(cls), 520);
+  }
+
+  /** Native share sheet (iPhone) first; clipboard + toast fallback. */
+  private async shareInvite(code: string, fallbackBtn?: HTMLButtonElement): Promise<void> {
+    const safe = this.safeRoomCode(code);
+    const url = this.inviteUrl(safe);
+    const text = this.t.shareText.replace('{CODE}', safe);
+    const nav = navigator as Navigator & {
+      share?: (data: ShareData) => Promise<void>;
+      canShare?: (data: ShareData) => boolean;
+    };
+    if (typeof nav.share === 'function') {
+      try {
+        await nav.share({ title: this.t.shareTitle, text, url });
+        return;
+      } catch (err) {
+        // User dismissed the share sheet: do nothing. Other failures fall back to copy.
+        if (err instanceof DOMException && err.name === 'AbortError') return;
+      }
+    }
+    if (fallbackBtn) {
+      this.copyInviteLink(fallbackBtn, safe);
+      return;
+    }
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(url);
+      } else {
+        this.fallbackCopy(url);
+      }
+    } catch {
+      this.fallbackCopy(url);
+    }
+    this.showShareToast(this.t.copiedToast);
+  }
+
   private copyInviteLink(button: HTMLButtonElement, code: string): void {
-    const url = `${window.location.origin}/?room=${encodeURIComponent(code)}`;
+    const url = this.inviteUrl(code);
     const prev = button.textContent;
     const markCopied = () => {
       button.textContent = this.t.copied;
@@ -372,6 +534,7 @@ export class GameUI {
         button.textContent = prev;
         button.classList.remove('copied');
       }, 1800);
+      this.showShareToast(this.t.copiedToast);
     };
 
     if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -436,8 +599,11 @@ export class GameUI {
     nameInput.placeholder = this.t.callsignPlaceholder;
     nameInput.value = this.callsign;
     nameInput.dataset.testid = 'callsign-input';
+    nameInput.autocomplete = 'off';
+    nameInput.spellcheck = false;
     nameInput.addEventListener('input', () => {
       this.callsign = nameInput.value;
+      writePref(PREF_KEYS.callsign, this.callsign.slice(0, MAX_DISPLAY_NAME_LENGTH));
     });
     nameGroup.append(nameLabel, nameInput);
     this.lobbyCard.appendChild(nameGroup);
@@ -499,6 +665,10 @@ export class GameUI {
     codeInput.placeholder = this.t.roomCodePlaceholder;
     codeInput.value = this.inviteCodePrefill ?? '';
     codeInput.dataset.testid = 'room-code-input';
+    codeInput.autocapitalize = 'characters';
+    codeInput.autocomplete = 'off';
+    codeInput.spellcheck = false;
+    codeInput.setAttribute('autocorrect', 'off');
     codeInput.addEventListener('input', () => {
       codeInput.value = codeInput.value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6);
     });
@@ -509,7 +679,7 @@ export class GameUI {
     const submitJoin = () => {
       const code = codeInput.value.trim().toUpperCase();
       if (code.length !== 6) {
-        this.showError('Enter a valid 6-character room code.');
+        this.showError(this.t.codeInvalid);
         return;
       }
       this.actions.onJoinRoom(code, this.callsign, this.selectedPilot);
@@ -549,17 +719,31 @@ export class GameUI {
     const codeMeta = el('div', 'room-code-meta');
     codeMeta.append(
       el('span', 'room-code-label', this.t.roomLabel),
-      el('span', 'room-code-value', room.code),
+      el('span', 'room-code-value', this.safeRoomCode(room.code)),
     );
     codeMeta.lastElementChild?.setAttribute('data-testid', 'active-room-code');
+    codeBox.appendChild(codeMeta);
 
-    const copyBtn = el('button', 'btn btn-accent btn-sm', this.t.copyInvite);
+    const inviteActions = el('div', 'invite-actions');
+    const shareBtn = el('button', 'btn btn-primary btn-share', this.t.shareInvite);
+    shareBtn.type = 'button';
+    shareBtn.dataset.testid = 'share-invite-btn';
+    const copyBtn = el('button', 'btn btn-accent', this.t.copyShort);
     copyBtn.type = 'button';
     copyBtn.dataset.testid = 'copy-invite-btn';
-    copyBtn.addEventListener('click', () => this.copyInviteLink(copyBtn, room.code));
+    copyBtn.setAttribute('aria-label', this.t.copyInvite);
+    copyBtn.addEventListener('click', () => {
+      hapticTap(10);
+      this.copyInviteLink(copyBtn, room.code);
+    });
+    shareBtn.addEventListener('click', () => {
+      hapticTap(10);
+      void this.shareInvite(room.code, copyBtn);
+    });
+    inviteActions.append(shareBtn, copyBtn);
 
-    codeBox.append(codeMeta, copyBtn);
     this.lobbyCard.appendChild(codeBox);
+    this.lobbyCard.appendChild(inviteActions);
 
     // Compact pilot swap strip while waiting
     const swapStrip = el('div', 'pilot-mini-strip');
@@ -660,13 +844,15 @@ export class GameUI {
     // Top-left: Position + Lap + Ring Combo
     const topLeft = el('div', 'hud-cluster hud-top-left');
     const posCard = el('div', 'hud-card pos-card');
+    this.posCard = posCard;
     this.hudPosVal = el('span', 'pos-big', '1st');
     this.hudPosVal.dataset.testid = 'hud-position';
     this.hudPosTotal = el('span', 'pos-sub', '/ 6');
     posCard.append(this.hudPosVal, this.hudPosTotal);
 
     const lapCard = el('div', 'hud-card lap-card');
-    lapCard.appendChild(el('span', 'hud-micro-label', this.t.lap));
+    this.hudLapLabel = el('span', 'hud-micro-label', this.t.lap);
+    lapCard.appendChild(this.hudLapLabel);
     this.hudLapVal = el('span', 'lap-val', `1 / ${TOTAL_LAPS}`);
     this.hudLapVal.dataset.testid = 'hud-lap';
     lapCard.appendChild(this.hudLapVal);
@@ -693,11 +879,13 @@ export class GameUI {
     this.hudMuteBtn.type = 'button';
     this.hudMuteBtn.addEventListener('click', () => {
       this.muted = this.actions.onToggleMute();
+      writePref(PREF_KEYS.muted, this.muted ? '1' : '0');
       this.syncUtilityLabels();
     });
 
     const hudLeaveBtn = el('button', 'pill-btn danger-pill', this.t.leaveRoom);
     hudLeaveBtn.type = 'button';
+    this.hudLeaveBtn = hudLeaveBtn;
     hudLeaveBtn.addEventListener('click', () => this.actions.onLeaveRoom());
 
     topRight.append(this.hudRoomBadge, this.hudLangBtn, this.hudMuteBtn, hudLeaveBtn);
@@ -708,7 +896,8 @@ export class GameUI {
     this.hudCountdown = el('div', 'hud-countdown hidden', '3');
     this.hudIncoming = el('div', 'hud-incoming hidden', '');
     this.hudEventToast = el('div', 'hud-toast hidden', '');
-    centerOverlay.append(this.hudIncoming, this.hudCountdown, this.hudEventToast);
+    this.hudDriftPill = el('div', 'hud-drift-pill hidden', '');
+    centerOverlay.append(this.hudIncoming, this.hudCountdown, this.hudEventToast, this.hudDriftPill);
 
     // Bottom Row
     const bottomRow = el('div', 'hud-bottom');
@@ -733,10 +922,12 @@ export class GameUI {
     meterTop.append(this.hudShieldsRow, this.hudRollTag);
 
     const barOuter = el('div', 'boost-bar-outer');
+    this.boostOuter = barOuter;
     this.hudBoostFill = el('div', 'boost-bar-fill');
     barOuter.appendChild(this.hudBoostFill);
 
-    const controlsHint = el('div', 'hud-controls-micro', this.t.controlsShort);
+    this.hudControlsHint = el('div', 'hud-controls-micro', this.controlsHintText());
+    const controlsHint = this.hudControlsHint;
     centerHud.append(meterTop, barOuter, controlsHint);
 
     // Bottom-right: Active Item Badge
@@ -758,85 +949,185 @@ export class GameUI {
   private buildTouchControls(): HTMLElement {
     const wrap = el('div', 'touch-controls');
 
-    // Left virtual thumb joystick
+    // ---------------- Left virtual thumb joystick ----------------
     const stickBase = el('div', 'touch-stick-base');
     const stickKnob = el('div', 'touch-stick-knob');
     stickBase.appendChild(stickKnob);
+    stickBase.setAttribute('aria-label', 'Joystick');
 
-    let activePointerId: number | null = null;
-    const maxRadius = 42;
+    let stickPointerId: number | null = null;
+    let originX = 0;
+    let originY = 0;
 
-    const updateStick = (clientX: number, clientY: number) => {
-      const rect = stickBase.getBoundingClientRect();
-      const cx = rect.left + rect.width / 2;
-      const cy = rect.top + rect.height / 2;
-      let dx = clientX - cx;
-      let dy = clientY - cy;
+    const radius = () => Math.max(30, stickBase.getBoundingClientRect().width * 0.36);
+
+    const applyStick = (clientX: number, clientY: number) => {
+      const maxRadius = radius();
+      let dx = clientX - originX;
+      let dy = clientY - originY;
       const dist = Math.hypot(dx, dy);
       if (dist > maxRadius) {
         dx = (dx / dist) * maxRadius;
         dy = (dy / dist) * maxRadius;
       }
       stickKnob.style.transform = `translate(${dx}px, ${dy}px)`;
-      this.actions.onTouchStick(dx / maxRadius, -dy / maxRadius);
+      // Small dead-zone keeps the kart straight when the thumb rests near center
+      let sx = dx / maxRadius;
+      let sy = -dy / maxRadius;
+      if (Math.hypot(sx, sy) < 0.08) {
+        sx = 0;
+        sy = 0;
+      }
+      this.actions.onTouchStick(sx, sy);
+    };
+
+    const releaseStick = (e: PointerEvent) => {
+      if (e.pointerId !== stickPointerId) return;
+      stickPointerId = null;
+      stickKnob.style.transform = 'translate(0px, 0px)';
+      stickBase.classList.remove('active');
+      this.actions.onTouchStick(0, 0);
     };
 
     stickBase.addEventListener('pointerdown', (e) => {
-      activePointerId = e.pointerId;
-      stickBase.setPointerCapture(e.pointerId);
-      updateStick(e.clientX, e.clientY);
+      // Ignore extra fingers landing on the stick while one is already steering
+      if (stickPointerId !== null) return;
+      e.preventDefault();
+      stickPointerId = e.pointerId;
+      try {
+        stickBase.setPointerCapture(e.pointerId);
+      } catch {
+        // ignore
+      }
+      // Floating origin: the stick centers wherever the thumb first lands
+      const rect = stickBase.getBoundingClientRect();
+      const cx = rect.left + rect.width / 2;
+      const cy = rect.top + rect.height / 2;
+      const maxRadius = radius();
+      const off = Math.hypot(e.clientX - cx, e.clientY - cy);
+      if (off <= maxRadius * 1.6) {
+        originX = e.clientX;
+        originY = e.clientY;
+      } else {
+        originX = cx;
+        originY = cy;
+      }
+      stickBase.classList.add('active');
+      applyStick(e.clientX, e.clientY);
     });
     stickBase.addEventListener('pointermove', (e) => {
-      if (e.pointerId !== activePointerId) return;
-      updateStick(e.clientX, e.clientY);
+      if (e.pointerId !== stickPointerId) return;
+      e.preventDefault();
+      applyStick(e.clientX, e.clientY);
     });
-    const resetStick = (e: PointerEvent) => {
-      if (e.pointerId !== activePointerId) return;
-      activePointerId = null;
-      stickKnob.style.transform = 'translate(0px, 0px)';
-      this.actions.onTouchStick(0, 0);
-    };
-    stickBase.addEventListener('pointerup', resetStick);
-    stickBase.addEventListener('pointercancel', resetStick);
+    stickBase.addEventListener('pointerup', releaseStick);
+    stickBase.addEventListener('pointercancel', releaseStick);
+    stickBase.addEventListener('lostpointercapture', releaseStick);
 
-    // Right arcade action buttons
+    // ---------------- Right arcade action buttons (curved arc) ----------------
     const rightBtns = el('div', 'touch-buttons');
-    const makeHoldBtn = (label: string, cls: string, onChange: (active: boolean) => void) => {
-      const b = el('button', `touch-btn ${cls}`, label);
+
+    /**
+     * Hold button with per-pointer tracking: stays active while ANY pointer that
+     * started on it is still down, and releases on up / cancel / lost capture even
+     * if the finger slid off the button.
+     */
+    const makeHoldBtn = (
+      key: 'btnDrift' | 'btnFire',
+      icon: string,
+      cls: string,
+      onChange: (active: boolean) => void,
+    ) => {
+      const b = el('button', `touch-btn ${cls}`);
       b.type = 'button';
+      const ico = el('span', 'touch-ico', icon);
+      const lbl = el('span', 'touch-lbl', this.t[key]);
+      b.append(ico, lbl);
+      b.setAttribute('aria-label', this.t[key]);
+      this.touchLabels.push({ node: lbl, key });
+      const pointers = new Set<number>();
+
+      const sync = () => {
+        const active = pointers.size > 0;
+        b.classList.toggle('pressed', active);
+        onChange(active);
+      };
+
       b.addEventListener('pointerdown', (e) => {
         e.preventDefault();
-        b.classList.add('pressed');
-        onChange(true);
+        try {
+          b.setPointerCapture(e.pointerId);
+        } catch {
+          // ignore
+        }
+        const wasIdle = pointers.size === 0;
+        pointers.add(e.pointerId);
+        if (wasIdle) hapticTap(10);
+        sync();
       });
-      const release = () => {
-        b.classList.remove('pressed');
-        onChange(false);
+      const release = (e: PointerEvent) => {
+        if (!pointers.delete(e.pointerId)) return;
+        sync();
       };
       b.addEventListener('pointerup', release);
       b.addEventListener('pointercancel', release);
-      b.addEventListener('pointerleave', release);
+      b.addEventListener('lostpointercapture', release);
+      // NOTE: deliberately no pointerleave release — with capture, sliding off must keep holding.
       return b;
     };
 
-    const makeTapBtn = (label: string, cls: string, onTap: () => void) => {
-      const b = el('button', `touch-btn ${cls}`, label);
+    const makeTapBtn = (
+      key: 'btnRoll' | 'btnItem',
+      icon: string,
+      cls: string,
+      onTap: () => void,
+    ) => {
+      const b = el('button', `touch-btn ${cls}`);
       b.type = 'button';
+      const ico = el('span', 'touch-ico', icon);
+      const lbl = el('span', 'touch-lbl', this.t[key]);
+      b.append(ico, lbl);
+      b.setAttribute('aria-label', this.t[key]);
+      this.touchLabels.push({ node: lbl, key });
       b.addEventListener('pointerdown', (e) => {
         e.preventDefault();
+        try {
+          b.setPointerCapture(e.pointerId);
+        } catch {
+          // ignore
+        }
         b.classList.add('pressed');
+        hapticTap(14);
         onTap();
-        window.setTimeout(() => b.classList.remove('pressed'), 140);
       });
+      const up = () => {
+        window.setTimeout(() => b.classList.remove('pressed'), 110);
+      };
+      b.addEventListener('pointerup', up);
+      b.addEventListener('pointercancel', up);
+      b.addEventListener('lostpointercapture', up);
       return b;
     };
 
     rightBtns.append(
-      makeTapBtn('ROLL', 'touch-roll', () => this.actions.onTouchRoll()),
-      makeTapBtn('ITEM', 'touch-item', () => this.actions.onTouchItem()),
-      makeHoldBtn('DRIFT', 'touch-drift', (a) => this.actions.onTouchDrift(a)),
-      makeHoldBtn('FIRE', 'touch-fire', (a) => this.actions.onTouchFire(a)),
+      makeTapBtn('btnRoll', '↻', 'touch-roll', () => this.actions.onTouchRoll()),
+      makeTapBtn('btnItem', '★', 'touch-item', () => this.actions.onTouchItem()),
+      makeHoldBtn('btnDrift', '≈', 'touch-drift', (a) => this.actions.onTouchDrift(a)),
+      makeHoldBtn('btnFire', '➤', 'touch-fire', (a) => this.actions.onTouchFire(a)),
     );
+
+    // Safety: if the page loses focus, release held touch states
+    window.addEventListener('blur', () => {
+      if (stickPointerId !== null) {
+        stickPointerId = null;
+        stickKnob.style.transform = 'translate(0px, 0px)';
+        stickBase.classList.remove('active');
+        this.actions.onTouchStick(0, 0);
+      }
+      this.actions.onTouchDrift(false);
+      this.actions.onTouchFire(false);
+      for (const b of Array.from(rightBtns.children)) b.classList.remove('pressed');
+    });
 
     wrap.append(stickBase, rightBtns);
     return wrap;
@@ -844,12 +1135,24 @@ export class GameUI {
 
   private drawMinimap(racers: readonly SnapshotRacer[], localId: string): void {
     const ctx = this.minimapCtx;
-    const w = this.minimapCanvas.width;
-    const h = this.minimapCanvas.height;
+    // Crisp on Retina iPhones: back the canvas at devicePixelRatio, draw in CSS pixels
+    const dpr = Math.min(3, Math.max(1, window.devicePixelRatio || 1));
+    const cssW = this.minimapCanvas.clientWidth || 136;
+    const cssH = this.minimapCanvas.clientHeight || 136;
+    const wantW = Math.round(cssW * dpr);
+    const wantH = Math.round(cssH * dpr);
+    if (this.minimapCanvas.width !== wantW || this.minimapCanvas.height !== wantH) {
+      this.minimapCanvas.width = wantW;
+      this.minimapCanvas.height = wantH;
+    }
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const w = cssW;
+    const h = cssH;
+    const k = w / 148; // scale decorations with map size
     ctx.clearRect(0, 0, w, h);
 
     const { minX, maxX, minZ, maxZ } = this.track.bounds;
-    const pad = 16;
+    const pad = 16 * k;
     const spanX = Math.max(1, maxX - minX);
     const spanZ = Math.max(1, maxZ - minZ);
     const scale = Math.min((w - pad * 2) / spanX, (h - pad * 2) / spanZ);
@@ -869,18 +1172,22 @@ export class GameUI {
       else ctx.lineTo(mx, my);
     });
     ctx.closePath();
-    ctx.strokeStyle = 'rgba(255, 255, 255, 0.28)';
-    ctx.lineWidth = 7;
+    ctx.lineJoin = 'round';
+    ctx.strokeStyle = 'rgba(255, 248, 231, 0.55)';
+    ctx.lineWidth = 8 * k;
     ctx.stroke();
-    ctx.strokeStyle = '#64ffda';
-    ctx.lineWidth = 2.5;
+    ctx.strokeStyle = '#0fb9a8';
+    ctx.lineWidth = 3 * k;
     ctx.stroke();
 
     // Start/Finish tick
     const startPt = this.track.sampleAt(0).pos;
     const [sx, sy] = toMap(startPt.x, startPt.z);
-    ctx.fillStyle = '#ffd54f';
-    ctx.fillRect(sx - 4, sy - 4, 8, 8);
+    ctx.fillStyle = '#ffb300';
+    ctx.strokeStyle = '#fff8e7';
+    ctx.lineWidth = 1.5 * k;
+    ctx.fillRect(sx - 4 * k, sy - 4 * k, 8 * k, 8 * k);
+    ctx.strokeRect(sx - 4 * k, sy - 4 * k, 8 * k, 8 * k);
 
     // Draw racer dots (local player last so always on top)
     const ordered = [...racers].sort((a, b) => (a.id === localId ? 1 : b.id === localId ? -1 : 0));
@@ -890,14 +1197,12 @@ export class GameUI {
       const def = PILOTS[r.pilot];
       const isMe = r.id === localId;
       ctx.beginPath();
-      ctx.arc(rx, ry, isMe ? 5.5 : 3.8, 0, Math.PI * 2);
+      ctx.arc(rx, ry, (isMe ? 6 : 4) * k, 0, Math.PI * 2);
       ctx.fillStyle = isMe ? '#ffffff' : def.primaryColor;
       ctx.fill();
-      if (isMe) {
-        ctx.lineWidth = 2.5;
-        ctx.strokeStyle = def.primaryColor;
-        ctx.stroke();
-      }
+      ctx.lineWidth = (isMe ? 2.5 : 1.2) * k;
+      ctx.strokeStyle = isMe ? def.primaryColor : 'rgba(58, 36, 22, 0.55)';
+      ctx.stroke();
     }
   }
 
@@ -908,6 +1213,34 @@ export class GameUI {
 
     const card = el('div', 'podium-card');
     card.appendChild(el('h2', 'podium-title', this.t.podiumTitle));
+
+    const me =
+      racers.find((r) => r.id === this.localPlayerId) ?? racers.find((r) => !r.isBot) ?? null;
+    if (me) {
+      const banner = el('div', `podium-result rank-${Math.min(4, Math.max(1, me.rank))}`);
+      banner.append(
+        el('span', 'podium-result-label', this.t.yourResult),
+        el('span', 'podium-result-pos', formatOrdinal(me.rank, this.lang)),
+      );
+      card.appendChild(banner);
+
+      const steps = el('div', 'podium-steps');
+      for (const place of [2, 1, 3]) {
+        const r = racers.find((x) => x.rank === place);
+        const step = el('div', `podium-step step-${place}${r && r.id === this.localPlayerId ? ' is-me' : ''}`);
+        if (r) {
+          const def = PILOTS[r.pilot];
+          const dot = el('span', 'pilot-swatch');
+          dot.style.background = `linear-gradient(135deg, ${def.primaryColor}, ${def.secondaryColor})`;
+          step.append(dot, el('span', 'podium-step-name', r.name), el('span', 'podium-step-time', formatTimeMs(r.finishTimeMs)));
+        } else {
+          step.appendChild(el('span', 'podium-step-name', '—'));
+        }
+        step.appendChild(el('span', 'podium-step-rank', formatOrdinal(place, this.lang)));
+        steps.appendChild(step);
+      }
+      card.appendChild(steps);
+    }
 
     const table = el('table', 'podium-table');
     const thead = document.createElement('thead');
@@ -927,7 +1260,7 @@ export class GameUI {
 
     const tbody = document.createElement('tbody');
     for (const r of racers) {
-      const tr = el('tr', r.id === this.localPlayerId ? 'is-me' : '');
+      const tr = el('tr', [`rank-row-${Math.min(4, r.rank)}`, r.id === this.localPlayerId ? 'is-me' : ''].join(' ').trim());
       const def = PILOTS[r.pilot];
       tr.appendChild(el('td', 'rank-cell', formatOrdinal(r.rank, this.lang)));
 
@@ -955,11 +1288,14 @@ export class GameUI {
     actionsRow.appendChild(rematchBtn);
 
     if (this.currentRoom) {
-      const inviteBtn = el('button', 'btn btn-accent', this.t.copyInvite);
-      inviteBtn.type = 'button';
       const code = this.currentRoom.code;
-      inviteBtn.addEventListener('click', () => this.copyInviteLink(inviteBtn, code));
-      actionsRow.appendChild(inviteBtn);
+      const shareBtn = el('button', 'btn btn-accent', this.t.shareInvite);
+      shareBtn.type = 'button';
+      shareBtn.addEventListener('click', () => {
+        hapticTap(10);
+        void this.shareInvite(code);
+      });
+      actionsRow.appendChild(shareBtn);
     }
 
     const lobbyBtn = el('button', 'btn btn-secondary', this.t.backToLobby);

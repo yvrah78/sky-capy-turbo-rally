@@ -2,8 +2,21 @@ import {
   BASE_CRUISE_SPEED,
   BOOST_SPEED_BONUS,
   BOT_ROSTER,
+  BOT_RUBBERBAND_MAX_BONUS,
+  BOT_RUBBERBAND_MAX_PENALTY,
+  BUMP_RADIUS,
+  BUMP_S_WINDOW,
+  COCONUT_COMEBACK_HOMING_GAIN,
+  COCONUT_HOMING_GAIN,
   COUNTDOWN_SECONDS,
   CRATE_RESPAWN_SEC,
+  DRIFT_BOOST_ENERGY,
+  DRIFT_BOOST_SECONDS,
+  DRIFT_CHARGE_MAX_SEC,
+  DRIFT_COUNTERSTEER_BONUS,
+  DRIFT_TIER1_CHARGE_SEC,
+  DRIFT_TIER2_CHARGE_SEC,
+  DRIFT_TIER3_CHARGE_SEC,
   FIRE_COOLDOWN,
   MAX_ALTITUDE_SPEED,
   MAX_LATERAL_SPEED,
@@ -11,8 +24,14 @@ import {
   MAX_SHIELDS,
   MIN_RACERS_WITH_BOTS,
   MIN_STUN_SPEED,
+  PEPPER_COMEBACK_DURATION_SEC,
+  PEPPER_DURATION_SEC,
   PEPPER_SPEED_BONUS,
   PINATA_RESPAWN_SEC,
+  RING_COMBO_MAX,
+  RING_COMBO_SPEED_CAP,
+  RING_COMBO_SPEED_PER,
+  RING_COMBO_WINDOW_SEC,
   ROLL_COOLDOWN,
   ROLL_DURATION,
   TOTAL_LAPS,
@@ -23,6 +42,7 @@ import {
   TRACK_SOFT_WALL,
 } from './constants.js';
 import { DEFAULT_TRACK, SkyTrack } from './track.js';
+import type { BotPersonality } from './constants.js';
 import type {
   GameEvent,
   HazardState,
@@ -75,6 +95,7 @@ export class RaceSimulation {
   private padCooldownByRacer = new Map<string, Map<number, number>>();
   private prevDriftByRacer = new Map<string, boolean>();
   private rng: () => number;
+  private botStyleById = new Map<string, { personality: BotPersonality; pace: number }>();
 
   constructor(track: SkyTrack = DEFAULT_TRACK, rng: () => number = Math.random) {
     this.track = track;
@@ -98,6 +119,7 @@ export class RaceSimulation {
     this.ringCooldownByRacer.clear();
     this.padCooldownByRacer.clear();
     this.prevDriftByRacer.clear();
+    this.botStyleById.clear();
 
     const participants: Array<ParticipantSpec & { isBot: boolean }> = humans.map((h) => ({
       ...h,
@@ -108,6 +130,10 @@ export class RaceSimulation {
     const botsNeeded = Math.max(0, MIN_RACERS_WITH_BOTS - participants.length);
     for (let i = 0; i < botsNeeded; i++) {
       const botDef = BOT_ROSTER[i % BOT_ROSTER.length]!;
+      this.botStyleById.set(`bot-${i + 1}`, {
+        personality: botDef.personality ?? 'cruiser',
+        pace: botDef.pace ?? 1,
+      });
       participants.push({
         id: `bot-${i + 1}`,
         name: `${botDef.name} [AI]`,
@@ -372,19 +398,30 @@ export class RaceSimulation {
       if (r.driftDir === 0) {
         r.driftDir = steer >= 0 ? 1 : -1;
       }
-      r.driftCharge = Math.min(1.8, r.driftCharge + dt);
-      r.driftTier = r.driftCharge >= 1.15 ? 2 : r.driftCharge >= 0.45 ? 1 : 0;
+      // Counter-steering (wiggling against the drift direction) charges slightly faster,
+      // rewarding active iPhone thumb play without being required.
+      const counterSteer = steer * r.driftDir < -0.25 ? 1 + DRIFT_COUNTERSTEER_BONUS : 1;
+      r.driftCharge = Math.min(DRIFT_CHARGE_MAX_SEC, r.driftCharge + dt * counterSteer);
+      r.driftTier =
+        r.driftCharge >= DRIFT_TIER3_CHARGE_SEC
+          ? 3
+          : r.driftCharge >= DRIFT_TIER2_CHARGE_SEC
+            ? 2
+            : r.driftCharge >= DRIFT_TIER1_CHARGE_SEC
+              ? 1
+              : 0;
     } else {
       if (wasDrifting && r.driftTier > 0) {
-        // Release Drift Mini-Turbo!
-        const bonusSec = r.driftTier === 2 ? 1.35 : 0.72;
-        const energyGain = r.driftTier === 2 ? 22 : 12;
+        // Release Drift Turbo! tier 1 = mini, 2 = super, 3 = ultra
+        const tier = Math.min(3, r.driftTier);
+        const bonusSec = DRIFT_BOOST_SECONDS[tier] ?? 0.7;
+        const energyGain = DRIFT_BOOST_ENERGY[tier] ?? 10;
         r.boostTimer = Math.max(r.boostTimer, bonusSec);
         r.boostEnergy = Math.min(100, r.boostEnergy + energyGain);
         events.push(
           this.emit('drift_boost', {
             racerId: r.id,
-            value: r.driftTier,
+            value: tier,
             s: r.s,
             lateral: r.lateral,
             altitude: r.altitude,
@@ -420,7 +457,7 @@ export class RaceSimulation {
 
     // Target forward speed calculation
     const groundEffect = r.altitude < 3.4 ? 5.5 : 0;
-    const ringBonus = Math.min(14, r.ringCombo * 2.2);
+    const ringBonus = Math.min(RING_COMBO_SPEED_CAP, r.ringCombo * RING_COMBO_SPEED_PER);
     let targetSpeed = BASE_CRUISE_SPEED + groundEffect + ringBonus;
 
     if (r.driftDir !== 0) {
@@ -441,11 +478,19 @@ export class RaceSimulation {
 
     // Mild friendly rubber-banding for AI bots so races stay competitive and exciting
     if (r.isBot && !r.finished) {
+      const style = this.botStyleById.get(r.id);
+      targetSpeed *= style?.pace ?? 1;
+      // Disconnected humans taken over by AI keep neutral pace.
       const leadProgress = this.getLeadHumanProgress();
-      if (leadProgress !== null) {
+      if (leadProgress !== null && style) {
         const gap = leadProgress - r.totalProgress;
-        if (gap > 70) targetSpeed += Math.min(15, (gap - 70) * 0.1);
-        else if (gap < -90) targetSpeed -= Math.min(12, (-gap - 90) * 0.08);
+        // Subtle, bounded rubber-banding: catch-up only when far behind, gentle ease-off
+        // only when far ahead. Never exceeds normal boost capability.
+        if (gap > 110) {
+          targetSpeed += Math.min(BOT_RUBBERBAND_MAX_BONUS, (gap - 110) * 0.06);
+        } else if (gap < -130) {
+          targetSpeed -= Math.min(BOT_RUBBERBAND_MAX_PENALTY, (-gap - 130) * 0.05);
+        }
       }
     }
 
@@ -546,11 +591,12 @@ export class RaceSimulation {
         const dAlt = r.altitude - ring.altitude;
         if (Math.hypot(dLat, dAlt) <= ring.radius + 1.8) {
           ringMap.set(ring.id, 3.0);
-          r.ringCombo += 1;
-          r.ringComboTimer = 4.8;
+          r.ringCombo = Math.min(RING_COMBO_MAX, r.ringCombo + 1);
+          r.ringComboTimer = RING_COMBO_WINDOW_SEC + Math.min(1.2, (r.ringCombo - 1) * 0.3);
           r.stats.rings += 1;
-          r.boostTimer = Math.max(r.boostTimer, 0.75);
-          r.boostEnergy = Math.min(100, r.boostEnergy + 22);
+          // Successive rings extend the boost and feed more energy (combo reward)
+          r.boostTimer = Math.max(r.boostTimer, 0.75 + (r.ringCombo - 1) * 0.18);
+          r.boostEnergy = Math.min(100, r.boostEnergy + 22 + (r.ringCombo - 1) * 3);
           events.push(
             this.emit('ring', {
               racerId: r.id,
@@ -601,6 +647,7 @@ export class RaceSimulation {
           this.crateCooldowns[crate.id] = CRATE_RESPAWN_SEC;
           if (!r.item && r.itemRouletteTimer <= 0) {
             r.pendingItem = this.rollWeightedItem(r.rank, this.racers.length);
+            r.comebackItem = this.isTrailingRank(r.rank, this.racers.length);
             r.itemRouletteTimer = 0.85;
           } else {
             r.boostEnergy = Math.min(100, r.boostEnergy + 14);
@@ -630,24 +677,23 @@ export class RaceSimulation {
     }
   }
 
+  /** Trailing pack: last two ranks (and never the leader). */
+  private isTrailingRank(rank: number, total: number): boolean {
+    return rank > 1 && rank >= Math.max(3, total - 1);
+  }
+
+  /**
+   * Rank-weighted item odds (pure, exported for tests/tuning).
+   * Leader: defensive/utility. Mid-pack: versatile. Trailing: comeback surges.
+   */
   private rollWeightedItem(rank: number, total: number): ItemId {
     const roll = this.rng();
-    // Leader gets defensive/trap items more often; trailing racers get comeback boost/homing!
-    if (rank <= 1) {
-      if (roll < 0.38) return 'jam';
-      if (roll < 0.74) return 'shield';
-      if (roll < 0.9) return 'pepper';
-      return 'coconut';
+    const w = itemWeightsForRank(rank, total);
+    let acc = 0;
+    for (const id of ITEM_ORDER) {
+      acc += w[id];
+      if (roll < acc) return id;
     }
-    if (rank >= Math.max(3, total - 1)) {
-      if (roll < 0.42) return 'pepper';
-      if (roll < 0.78) return 'coconut';
-      if (roll < 0.92) return 'shield';
-      return 'jam';
-    }
-    if (roll < 0.32) return 'coconut';
-    if (roll < 0.6) return 'pepper';
-    if (roll < 0.82) return 'shield';
     return 'jam';
   }
 
@@ -690,6 +736,7 @@ export class RaceSimulation {
           }
         }
         const id = `coco-${this.nextEntitySeq++}`;
+        const comeback = r.comebackItem === true;
         this.projectiles.push({
           id,
           kind: 'coconut',
@@ -698,7 +745,8 @@ export class RaceSimulation {
           s: this.track.wrapS(r.s + 5.5),
           lateral: r.lateral,
           altitude: r.altitude,
-          speed: Math.max(138, r.speed + 52),
+          speed: Math.max(138, r.speed + 52) + (comeback ? 14 : 0),
+          homingGain: comeback ? COCONUT_COMEBACK_HOMING_GAIN : COCONUT_HOMING_GAIN,
           ttl: 5.2,
           deflected: false,
         });
@@ -714,8 +762,13 @@ export class RaceSimulation {
         break;
       }
       case 'pepper': {
-        r.pepperTimer = 2.7;
-        r.boostTimer = Math.max(r.boostTimer, 2.7);
+        // Trailing racers get an Overdrive surge: longer pepper burn for dramatic comebacks
+        const pepperDur =
+          r.comebackItem === true || this.isTrailingRank(r.rank, this.racers.length)
+            ? PEPPER_COMEBACK_DURATION_SEC
+            : PEPPER_DURATION_SEC;
+        r.pepperTimer = pepperDur;
+        r.boostTimer = Math.max(r.boostTimer, pepperDur);
         r.jamTimer = 0;
         r.boostEnergy = Math.min(100, r.boostEnergy + 30);
         events.push(
@@ -840,8 +893,9 @@ export class RaceSimulation {
           if (ds > -6 && ds < 145) {
             target.incomingLock = true;
           }
-          p.lateral += (target.lateral - p.lateral) * Math.min(1, dt * 6.5);
-          p.altitude += (target.altitude - p.altitude) * Math.min(1, dt * 6.5);
+          const gain = p.homingGain ?? COCONUT_HOMING_GAIN;
+          p.lateral += (target.lateral - p.lateral) * Math.min(1, dt * gain);
+          p.altitude += (target.altitude - p.altitude) * Math.min(1, dt * gain);
         }
       } else {
         // Mild aim-assist on plasma bolts toward rival or piñata in tight forward cone
@@ -1020,24 +1074,73 @@ export class RaceSimulation {
     );
   }
 
+  /**
+   * Bouncy, playful kart-to-kart separation in the lateral/altitude plane.
+   * - Separates along the true contact normal (including vertically stacked karts).
+   * - Perfectly overlapping karts get a deterministic split direction (no NaN / stuck).
+   * - Adds a small elastic velocity kick so karts bounce apart instead of grinding.
+   * - Near track edges the inward kart absorbs more of the push so nobody wedges on the wall.
+   */
   private resolveRacerBumps(): void {
-    for (let i = 0; i < this.racers.length; i++) {
-      for (let j = i + 1; j < this.racers.length; j++) {
+    const n = this.racers.length;
+    for (let i = 0; i < n; i++) {
+      for (let j = i + 1; j < n; j++) {
         const a = this.racers[i]!;
         const b = this.racers[j]!;
-        const ds = Math.abs(this.track.signedDeltaS(a.s, b.s));
-        if (ds < 4.2) {
-          const dLat = b.lateral - a.lateral;
-          const dAlt = b.altitude - a.altitude;
-          const dist = Math.hypot(dLat, dAlt);
-          if (dist < 3.4) {
-            const push = (3.4 - dist) * 0.5;
-            const nx = dist > 0.01 ? dLat / dist : 1;
-            a.lateral -= nx * push;
-            b.lateral += nx * push;
-          }
+        const dsSigned = this.track.signedDeltaS(a.s, b.s); // + => b ahead of a
+        if (Math.abs(dsSigned) >= BUMP_S_WINDOW) continue;
+        const dLat = b.lateral - a.lateral;
+        const dAlt = b.altitude - a.altitude;
+        const dist = Math.hypot(dLat, dAlt);
+        if (dist >= BUMP_RADIUS) continue;
+
+        let nx: number;
+        let ny: number;
+        if (dist > 0.05) {
+          nx = dLat / dist;
+          ny = dAlt / dist;
+        } else {
+          // Coincident: split deterministically by id ordering, mostly sideways
+          const sign = a.id < b.id ? 1 : -1;
+          nx = sign;
+          ny = 0;
         }
+
+        const overlap = BUMP_RADIUS - dist;
+        const push = overlap * 0.5;
+
+        // Edge-aware weighting: if one kart is pinned near a side wall, push the other more.
+        const aEdge = Math.abs(a.lateral) > TRACK_SOFT_WALL - 0.6 && Math.sign(nx) === -Math.sign(a.lateral); // separation pushes a outward
+        const bEdge = Math.abs(b.lateral) > TRACK_SOFT_WALL - 0.6 && Math.sign(nx) === Math.sign(b.lateral); // separation pushes b outward
+        let shareA = 0.5;
+        if (aEdge && !bEdge) shareA = 0.15;
+        else if (bEdge && !aEdge) shareA = 0.85;
+
+        a.lateral -= nx * push * 2 * shareA;
+        b.lateral += nx * push * 2 * (1 - shareA);
+        a.altitude -= ny * push * 2 * shareA;
+        b.altitude += ny * push * 2 * (1 - shareA);
+
+        // Elastic velocity kick (bounded) for a bouncy feel
+        const kick = Math.min(9, 3 + overlap * 2.4);
+        a.latVel -= nx * kick * 2 * shareA;
+        b.latVel += nx * kick * 2 * (1 - shareA);
+        a.altVel -= ny * kick * 0.9 * 2 * shareA;
+        b.altVel += ny * kick * 0.9 * 2 * (1 - shareA);
+
       }
+    }
+
+    // Keep everyone inside the track envelope after separation
+    for (const r of this.racers) {
+      if (r.lateral > TRACK_HALF_WIDTH) {
+        r.lateral = TRACK_HALF_WIDTH;
+        r.latVel = Math.min(r.latVel, 0);
+      } else if (r.lateral < -TRACK_HALF_WIDTH) {
+        r.lateral = -TRACK_HALF_WIDTH;
+        r.latVel = Math.max(r.latVel, 0);
+      }
+      r.altitude = Math.max(TRACK_MIN_ALTITUDE, Math.min(TRACK_MAX_ALTITUDE, r.altitude));
     }
   }
 
@@ -1066,17 +1169,38 @@ export class RaceSimulation {
   }
 
   private computeBotInput(bot: RacerState): PlayerInput {
-    // Pick nearest upcoming attractive target (ring, crate, or boost pad)
+    const style = this.botStyleById.get(bot.id)?.personality ?? 'cruiser';
+    const prefersLowRoad = style === 'brawler' || style === 'rookie';
+    const prefersRings = style === 'ringchaser' || style === 'drifter' || style === 'ace';
+
+    // Pick nearest upcoming attractive target (ring, crate, boost pad) by personality
     let targetLat = Math.sin(bot.s * 0.015 + bot.rank * 1.4) * 6;
-    let targetAlt = TRACK_CRUISE_ALTITUDE + 0.6;
-    let bestDist = 115;
+    let targetAlt = prefersLowRoad ? TRACK_CRUISE_ALTITUDE - 0.4 : TRACK_CRUISE_ALTITUDE + 0.6;
+    let bestScore = 115;
 
     for (const ring of this.track.rings) {
       const ds = this.track.signedDeltaS(bot.s, ring.s);
-      if (ds > 8 && ds < bestDist) {
-        bestDist = ds;
-        targetLat = ring.lateral;
-        targetAlt = ring.altitude;
+      if (ds > 8 && ds < 115) {
+        const score = prefersRings ? ds * 0.75 : prefersLowRoad ? ds * 1.6 : ds;
+        if (score < bestScore) {
+          bestScore = score;
+          targetLat = ring.lateral;
+          targetAlt = ring.altitude;
+        }
+      }
+    }
+
+    if (prefersLowRoad || style === 'cruiser') {
+      for (const pad of this.track.boostPads) {
+        const ds = this.track.signedDeltaS(bot.s, pad.s);
+        if (ds > 6 && ds < 100) {
+          const score = prefersLowRoad ? ds * 0.7 : ds * 1.1;
+          if (score < bestScore) {
+            bestScore = score;
+            targetLat = pad.lateral;
+            targetAlt = TRACK_CRUISE_ALTITUDE - 0.6;
+          }
+        }
       }
     }
 
@@ -1084,8 +1208,8 @@ export class RaceSimulation {
       for (const crate of this.track.crates) {
         if (this.crateCooldowns[crate.id]! > 0) continue;
         const ds = this.track.signedDeltaS(bot.s, crate.s);
-        if (ds > 6 && ds < Math.min(bestDist, 75)) {
-          bestDist = ds;
+        if (ds > 6 && ds < Math.min(bestScore, 75)) {
+          bestScore = ds;
           targetLat = crate.lateral;
           targetAlt = crate.altitude;
         }
@@ -1100,17 +1224,27 @@ export class RaceSimulation {
       }
     }
 
+    // Dodge incoming homing coconuts laterally when not rolling
+    if (bot.incomingLock && bot.rollTimer <= 0) {
+      targetLat = bot.lateral >= 0 ? bot.lateral - 7 : bot.lateral + 7;
+    }
+
     const latErr = targetLat - bot.lateral;
     const altErr = targetAlt - bot.altitude;
-    const steer = Math.max(-1, Math.min(1, latErr * 0.14));
+    const steerGain = style === 'ace' ? 0.17 : style === 'rookie' ? 0.12 : 0.14;
+    const steer = Math.max(-1, Math.min(1, latErr * steerGain));
     const pitch = Math.max(-1, Math.min(1, altErr * 0.35));
 
     const frame = this.track.sampleAt(bot.s);
-    const drift = Math.abs(frame.curvature) > 0.11 && Math.abs(steer) > 0.28;
+    const curveThresh = style === 'drifter' ? 0.08 : 0.11;
+    // Hold drift through sweeping curves; drifters & aces release-boost more eagerly by
+    // drifting whenever the curve is meaningful.
+    const drift = Math.abs(frame.curvature) > curveThresh && Math.abs(steer) > 0.24;
 
     // Fire blaster when rival or piñata is roughly ahead
     let fire = false;
-    if (bot.fireCooldown <= 0 && this.rng() < 0.22) {
+    const fireChance = style === 'brawler' ? 0.34 : style === 'rookie' ? 0.14 : 0.22;
+    if (bot.fireCooldown <= 0 && this.rng() < fireChance) {
       for (const other of this.racers) {
         if (other.id === bot.id || other.finished) continue;
         const ds = this.track.signedDeltaS(bot.s, other.s);
@@ -1119,18 +1253,29 @@ export class RaceSimulation {
           break;
         }
       }
+      if (!fire && (style === 'ringchaser' || style === 'trickster')) {
+        for (const pin of this.track.pinatas) {
+          if (this.pinataCooldowns[pin.id]! > 0) continue;
+          const ds = this.track.signedDeltaS(bot.s, pin.s);
+          if (ds > 8 && ds < 80 && Math.hypot(pin.lateral - bot.lateral, pin.altitude - bot.altitude) < 6) {
+            fire = true;
+            break;
+          }
+        }
+      }
     }
 
     // Barrel roll defensively if locked on by incoming Comet Coconut
-    const roll = bot.incomingLock && bot.rollCooldown <= 0 && this.rng() < 0.28;
+    const rollChance = style === 'ace' ? 0.42 : style === 'rookie' ? 0.18 : 0.3;
+    const roll = bot.incomingLock && bot.rollCooldown <= 0 && this.rng() < rollChance;
 
     // Use active item smartly
     let useItem = false;
     if (bot.item) {
       if (bot.item === 'pepper' || bot.item === 'coconut') {
-        useItem = this.rng() < 0.12;
+        useItem = this.rng() < (style === 'brawler' ? 0.18 : 0.12);
       } else if (bot.item === 'jam') {
-        useItem = this.rng() < 0.08;
+        useItem = this.rng() < (style === 'trickster' ? 0.16 : 0.08);
       } else if (bot.item === 'shield') {
         const rivalNear = this.racers.some(
           (o) => o.id !== bot.id && Math.abs(this.track.signedDeltaS(bot.s, o.s)) < 20,
@@ -1201,6 +1346,10 @@ export class RaceSimulation {
       itemRouletteTimer: Math.round(r.itemRouletteTimer * 100) / 100,
       incomingLock: r.incomingLock,
       stats: { ...r.stats },
+      driftCharge: Math.round(r.driftCharge * 100) / 100,
+      ringComboTimer: Math.round(r.ringComboTimer * 100) / 100,
+      comebackActive:
+        r.comebackItem === true && (r.pepperTimer > 0 || r.item === 'pepper' || r.item === 'coconut'),
     }));
 
     return {
@@ -1222,4 +1371,27 @@ export class RaceSimulation {
       events,
     };
   }
+}
+
+const ITEM_ORDER: readonly ItemId[] = ['coconut', 'pepper', 'shield', 'jam'];
+
+export interface ItemWeights {
+  coconut: number;
+  pepper: number;
+  shield: number;
+  jam: number;
+}
+
+/**
+ * Rank-based item drop weights (sum to 1). Exported for tests & tuning docs.
+ * - Leader (rank 1): mostly defensive/utility (jam trap, shield) + small speed.
+ * - Mid-pack: versatile mix of coconut / pepper / shield / jam.
+ * - Trailing (last two ranks, never leader): comeback pepper surge + homing coconut.
+ */
+export function itemWeightsForRank(rank: number, total: number): ItemWeights {
+  if (rank <= 1) return { coconut: 0.07, pepper: 0.15, shield: 0.36, jam: 0.42 };
+  if (rank > 1 && rank >= Math.max(3, total - 1)) {
+    return { coconut: 0.36, pepper: 0.44, shield: 0.13, jam: 0.07 };
+  }
+  return { coconut: 0.31, pepper: 0.29, shield: 0.22, jam: 0.18 };
 }

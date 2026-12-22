@@ -120,7 +120,7 @@ export interface RacerState {
   pepperTimer: number;
   driftDir: number; // -1, 0, 1
   driftCharge: number;
-  driftTier: number; // 0 = none, 1 = blue, 2 = gold
+  driftTier: number; // 0 = none, 1 = blue (mini), 2 = gold (super), 3 = violet (ultra)
   rollTimer: number;
   rollDir: number;
   rollCooldown: number;
@@ -137,6 +137,8 @@ export interface RacerState {
   incomingLock: boolean;
 
   stats: RacerStats;
+  /** Server-internal: this racer's current item/coconut was granted as a trailing comeback. */
+  comebackItem?: boolean;
 }
 
 export interface ProjectileState {
@@ -150,6 +152,8 @@ export interface ProjectileState {
   speed: number;
   ttl: number;
   deflected: boolean;
+  /** Optional internal-grade homing strength (comeback coconuts home harder). */
+  homingGain?: number;
 }
 
 export interface HazardState {
@@ -245,6 +249,12 @@ export interface SnapshotRacer {
   itemRouletteTimer: number;
   incomingLock: boolean;
   stats: RacerStats;
+  /** Optional: seconds of drift charge accumulated (for HUD charge meters). */
+  driftCharge?: number;
+  /** Optional: seconds left in the ring-combo chain window. */
+  ringComboTimer?: number;
+  /** Optional: true while this racer holds a comeback-grade item effect window. */
+  comebackActive?: boolean;
 }
 
 export interface RaceSnapshotPayload {

@@ -32,8 +32,8 @@ export const MAX_LATERAL_SPEED = 32;
 export const MAX_ALTITUDE_SPEED = 14;
 
 export const MAX_SHIELDS = 3;
-export const ROLL_DURATION = 0.52;
-export const ROLL_COOLDOWN = 1.35;
+export const ROLL_DURATION = 0.68; // generous iPhone dodge window (was 0.52)
+export const ROLL_COOLDOWN = 1.15; // snappier re-roll (was 1.35)
 export const FIRE_COOLDOWN = 0.24;
 export const CRATE_RESPAWN_SEC = 5.5;
 export const PINATA_RESPAWN_SEC = 10.5;
@@ -114,12 +114,51 @@ export const PILOTS: Record<PilotId, PilotDefinition> = {
   },
 };
 
-export const BOT_ROSTER: readonly { name: string; pilot: PilotId }[] = [
-  { name: 'Breeze', pilot: 'axol' },
-  { name: 'Mango', pilot: 'tuco' },
-  { name: 'Mochi', pilot: 'shiba' },
-  { name: 'Yuzu', pilot: 'capy' },
-  { name: 'Koi', pilot: 'axol' },
-  { name: 'Samba', pilot: 'tuco' },
-  { name: 'Pochi', pilot: 'shiba' },
+// 3-tier drift turbo: mini (blue) -> super (gold) -> ultra (violet) charge thresholds in seconds
+export const DRIFT_TIER1_CHARGE_SEC = 0.45;
+export const DRIFT_TIER2_CHARGE_SEC = 1.15;
+export const DRIFT_TIER3_CHARGE_SEC = 2.05;
+export const DRIFT_CHARGE_MAX_SEC = 3.2;
+/** Boost seconds granted on drift release, indexed by tier 0..3. */
+export const DRIFT_BOOST_SECONDS: readonly number[] = [0, 0.7, 1.3, 2.0];
+/** Boost-energy granted on drift release, indexed by tier 0..3. */
+export const DRIFT_BOOST_ENERGY: readonly number[] = [0, 10, 20, 32];
+/** Extra drift charge multiplier while counter-steering (wiggle) during a drift. */
+export const DRIFT_COUNTERSTEER_BONUS = 0.3;
+
+// Ring combo chain
+export const RING_COMBO_WINDOW_SEC = 4.8;
+export const RING_COMBO_MAX = 6;
+export const RING_COMBO_SPEED_PER = 2.6;
+export const RING_COMBO_SPEED_CAP = 15;
+
+// Comeback tuning
+export const PEPPER_DURATION_SEC = 2.7;
+export const PEPPER_COMEBACK_DURATION_SEC = 3.6;
+export const COCONUT_HOMING_GAIN = 6.5;
+export const COCONUT_COMEBACK_HOMING_GAIN = 8.5;
+
+// Kart bumping
+export const BUMP_RADIUS = 3.4;
+export const BUMP_S_WINDOW = 4.2;
+
+// AI rubber-banding (subtle, fair, bounded)
+export const BOT_RUBBERBAND_MAX_BONUS = 9;
+export const BOT_RUBBERBAND_MAX_PENALTY = 7;
+
+export type BotPersonality = 'ace' | 'drifter' | 'brawler' | 'ringchaser' | 'trickster' | 'cruiser' | 'rookie';
+
+export const BOT_ROSTER: readonly {
+  name: string;
+  pilot: PilotId;
+  personality?: BotPersonality;
+  pace?: number;
+}[] = [
+  { name: 'Breeze', pilot: 'axol', personality: 'cruiser', pace: 1.0 },
+  { name: 'Mango', pilot: 'tuco', personality: 'brawler', pace: 1.01 },
+  { name: 'Mochi', pilot: 'shiba', personality: 'drifter', pace: 1.0 },
+  { name: 'Yuzu', pilot: 'capy', personality: 'ringchaser', pace: 1.0 },
+  { name: 'Koi', pilot: 'axol', personality: 'trickster', pace: 0.99 },
+  { name: 'Samba', pilot: 'tuco', personality: 'ace', pace: 1.02 },
+  { name: 'Pochi', pilot: 'shiba', personality: 'rookie', pace: 0.97 },
 ];

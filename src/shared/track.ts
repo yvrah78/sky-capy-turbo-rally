@@ -215,13 +215,16 @@ export class SkyTrack {
     // 4. Deterministic gameplay features placed around the circuit
     const L = this.length;
 
-    // 18 Spinning Golden Boost Rings (combo arcs & aerial slaloms)
+    // Spinning Golden Boost Rings (combo arcs & aerial slaloms).
+    // High-road chains (altitude >= 6.2) weave left/right as skill lines;
+    // low turbo-pad lines sit on the opposite side beneath them.
     const ringSpecs: Array<[number, number, number]> = [
       [0.045, 0, 4.4],
       [0.072, -5.5, 5.4],
-      [0.102, 5.5, 6.2],
-      [0.165, -7.0, 5.2],
-      [0.205, 0, 6.8],
+      [0.102, 5.5, 6.4],
+      [0.165, -7.0, 5.6],
+      [0.186, -2.0, 7.0],
+      [0.205, 0, 7.2],
       [0.255, 7.5, 4.8],
       [0.325, -4.0, 5.8],
       [0.36, 4.0, 6.5],
@@ -230,10 +233,11 @@ export class SkyTrack {
       [0.535, 0, 6.6],
       [0.585, 8.0, 5.2],
       [0.655, -5.0, 4.9],
-      [0.71, 6.0, 6.3],
+      [0.683, 1.5, 6.6],
+      [0.71, 6.0, 6.8],
       [0.77, 0, 5.5],
       [0.835, -6.5, 5.8],
-      [0.895, 5.5, 4.8],
+      [0.895, 5.5, 5.6],
       [0.945, 0, 4.2],
     ];
     this.rings = ringSpecs.map(([frac, lateral, altitude], id) => ({
@@ -244,7 +248,7 @@ export class SkyTrack {
       radius: 4.5,
     }));
 
-    // 10 Checkered Deck Boost Pads
+    // Checkered Deck Boost Pads (low-road turbo lines, altitude <= 4.0 to collect)
     const padSpecs: Array<[number, number]> = [
       [0.03, 0],
       [0.135, 6.5],
@@ -253,6 +257,7 @@ export class SkyTrack {
       [0.405, 7.0],
       [0.515, -6.0],
       [0.625, 0],
+      [0.684, -6.5],
       [0.74, -7.0],
       [0.86, 6.5],
       [0.965, 0],

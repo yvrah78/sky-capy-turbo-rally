@@ -52,6 +52,28 @@ export interface Strings {
   toastPinata: string;
   toastFinalLap: string;
   toastGo: string;
+  // Workstream C additions (iPhone UX polish)
+  shareInvite: string;
+  shareTitle: string;
+  shareText: string;
+  copyShort: string;
+  codeInvalid: string;
+  copiedToast: string;
+  touchControls: string;
+  btnRoll: string;
+  btnItem: string;
+  btnDrift: string;
+  btnFire: string;
+  driftLabel: string;
+  driftTier1: string;
+  driftTier2: string;
+  driftTier3: string;
+  boostCallout: string;
+  lapCallout: string;
+  yourResult: string;
+  youTag: string;
+  rollCooling: string;
+  controlsTouch: string;
 }
 
 export const I18N: Record<Lang, Strings> = {
@@ -110,17 +132,38 @@ export const I18N: Record<Lang, Strings> = {
     toastPinata: 'PIÑATA CONFETTI BOOST!',
     toastFinalLap: 'FINAL LAP!',
     toastGo: 'GO!!',
+    shareInvite: 'Share Invite',
+    shareTitle: 'SKY CAPY: TURBO RALLY',
+    shareText: 'Race me in the sky? 🌤️ Room {CODE} is open in SKY CAPY: TURBO RALLY. Tap to join:',
+    copyShort: 'Copy',
+    codeInvalid: 'Enter a valid 6-character room code.',
+    copiedToast: 'Invite link copied! Send it to your crew.',
+    touchControls: 'Left thumb steers • Right thumb: FIRE, DRIFT, ROLL, ITEM',
+    btnRoll: 'ROLL',
+    btnItem: 'ITEM',
+    btnDrift: 'DRIFT',
+    btnFire: 'FIRE',
+    driftLabel: 'DRIFT',
+    driftTier1: 'DRIFT!',
+    driftTier2: 'SUPER DRIFT!',
+    driftTier3: 'ULTRA DRIFT!',
+    boostCallout: 'BOOST!',
+    lapCallout: 'LAP',
+    yourResult: 'You finished',
+    youTag: 'YOU',
+    rollCooling: 'ROLL',
+    controlsTouch: 'Joystick Steer • FIRE Shoot • DRIFT Hold • ROLL Dodge • ITEM Use',
   },
   es: {
     subtitle: 'TURBO RALLY • ARCHIPIÉLAGO CELESTE',
     callsign: 'Apodo de Piloto',
-    callsignPlaceholder: 'Tu nombre (máx 16)',
+    callsignPlaceholder: 'Tu nombre (máx. 16)',
     choosePilot: 'Elige tu Piloto',
     quickPlay: 'Partida Rápida (Solo vs Bots)',
     createRoom: 'Crear Sala Online',
     joinByCode: 'Unirse con Código',
     joinBtn: 'Entrar',
-    roomCodePlaceholder: 'CÓDIGO 6',
+    roomCodePlaceholder: 'CÓDIGO DE 6',
     inviteHint: '¡Invitación detectada! Elige piloto y únete.',
     roomLabel: 'SALA',
     copyInvite: 'Copiar Enlace',
@@ -138,12 +181,12 @@ export const I18N: Record<Lang, Strings> = {
     lap: 'VUELTA',
     overdrive: 'TURBO',
     rollReady: 'GIRO LISTO [Q/E]',
-    incomingAlert: '¡COCO TELEDIGIDO! ¡GIRO TONEL [Q/E]!',
-    ringChain: 'RACHA AROS',
-    noItem: 'ATRAVIESA CAJA ?',
+    incomingAlert: '¡COCO EN CAMINO! ¡GIRO TONEL [Q/E]!',
+    ringChain: 'RACHA DE AROS',
+    noItem: 'ATRAVIESA LA CAJA ?',
     rollingItem: 'RULETA...',
     controlsShort: 'WASD/Flechas Volar • Espacio Disparo • Q/E Giro • Shift Derrape • F Objeto',
-    connectingBanner: 'Conectando al servidor (el inicio en frío puede tardar ~30s)...',
+    connectingBanner: 'Conectando al servidor (el inicio en frío puede tardar ~30 s)...',
     reconnectingBanner: 'Reconectando con el servidor...',
     podiumTitle: 'PODIO DEL ARCHIPIÉLAGO',
     colRank: 'POS',
@@ -154,18 +197,39 @@ export const I18N: Record<Lang, Strings> = {
     colDeflects: 'DESVÍOS',
     rematch: 'Revancha / Jugar Otra Vez',
     backToLobby: 'Volver al Hangar',
-    muteOn: 'Silencio',
-    muteOff: 'Sonido',
+    muteOn: 'Sonido Apagado',
+    muteOff: 'Sonido Encendido',
     items: {
       coconut: 'Coco Cometa',
       pepper: 'Chile Turbo',
       shield: 'Escudo Burbuja',
-      jam: 'Nube Mermelada',
+      jam: 'Nube de Mermelada',
     },
     toastDeflect: '¡DESVÍO CON GIRO TONEL!',
     toastPinata: '¡PIÑATA CONFETI TURBO!',
     toastFinalLap: '¡ÚLTIMA VUELTA!',
     toastGo: '¡YA!',
+    shareInvite: 'Compartir Invitación',
+    shareTitle: 'SKY CAPY: TURBO RALLY',
+    shareText: '¿Corremos en el cielo? 🌤️ La sala {CODE} está abierta en SKY CAPY: TURBO RALLY. Toca para unirte:',
+    copyShort: 'Copiar',
+    codeInvalid: 'Escribe un código de sala válido de 6 caracteres.',
+    copiedToast: '¡Enlace copiado! Mándaselo a tu escuadrón.',
+    touchControls: 'Pulgar izquierdo dirige • Pulgar derecho: DISPARO, DERRAPE, GIRO, OBJETO',
+    btnRoll: 'GIRO',
+    btnItem: 'OBJETO',
+    btnDrift: 'DERRAPE',
+    btnFire: 'DISPARO',
+    driftLabel: 'DERRAPE',
+    driftTier1: '¡DERRAPE!',
+    driftTier2: '¡SUPERDERRAPE!',
+    driftTier3: '¡ULTRADERRAPE!',
+    boostCallout: '¡TURBO!',
+    lapCallout: 'VUELTA',
+    yourResult: 'Terminaste',
+    youTag: 'TÚ',
+    rollCooling: 'GIRO',
+    controlsTouch: 'Joystick Dirigir • DISPARO Tirar • DERRAPE Mantener • GIRO Esquivar • OBJETO Usar',
   },
 };
 
@@ -192,4 +256,42 @@ export function formatTimeMs(ms: number | null): string {
   const secs = Math.floor(totalSec % 60);
   const hundredths = Math.floor((ms % 1000) / 10);
   return `${mins}:${String(secs).padStart(2, '0')}.${String(hundredths).padStart(2, '0')}`;
+}
+
+// ---------------------------------------------------------------------------
+// Safe localStorage helpers (never throw: private mode / blocked storage)
+// ---------------------------------------------------------------------------
+export const PREF_KEYS = {
+  lang: 'skycapy.lang',
+  muted: 'skycapy.muted',
+  callsign: 'skycapy.callsign',
+} as const;
+
+export function readPref(key: string): string | null {
+  try {
+    return window.localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+export function writePref(key: string, value: string): void {
+  try {
+    window.localStorage.setItem(key, value);
+  } catch {
+    // storage unavailable — ignore
+  }
+}
+
+/** Stored language, else browser language (es* -> ES), else EN. */
+export function detectInitialLang(): Lang {
+  const stored = readPref(PREF_KEYS.lang);
+  if (stored === 'en' || stored === 'es') return stored;
+  try {
+    const nav = (navigator.language || '').toLowerCase();
+    if (nav.startsWith('es')) return 'es';
+  } catch {
+    // ignore
+  }
+  return 'en';
 }

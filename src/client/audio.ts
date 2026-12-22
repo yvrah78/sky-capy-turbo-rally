@@ -7,11 +7,24 @@ export class ArcadeAudio {
   private masterGain: GainNode | null = null;
   private musicGain: GainNode | null = null;
   private sfxGain: GainNode | null = null;
-  private muted = false;
+  private muted = readStoredMute();
   private musicTimer: number | null = null;
   private musicStep = 0;
   private racingIntensity = false;
   private lastDriftSfxAt = 0;
+
+  // Workstream C: dynamic layers (engine hum + drift charge tone)
+  private engineOsc: OscillatorNode | null = null;
+  private engineOsc2: OscillatorNode | null = null;
+  private engineFilter: BiquadFilterNode | null = null;
+  private engineGain: GainNode | null = null;
+  private driftOsc: OscillatorNode | null = null;
+  private driftGain: GainNode | null = null;
+  private lastDriftSeenAt = 0;
+  private lastDriftTier = 0;
+  private dynTimer: number | null = null;
+  private gestureInstalled = false;
+  private silentUnlocked = false;
 
   isMuted(): boolean {
     return this.muted;
@@ -19,8 +32,16 @@ export class ArcadeAudio {
 
   setMuted(muted: boolean): void {
     this.muted = muted;
+    writeStoredMute(muted);
     if (this.masterGain && this.ctx) {
-      this.masterGain.gain.setTargetAtTime(muted ? 0 : 0.72, this.ctx.currentTime, 0.03);
+      const now = this.ctx.currentTime;
+      this.masterGain.gain.cancelScheduledValues(now);
+      if (muted) {
+        // Silence immediately when toggled off
+        this.masterGain.gain.setValueAtTime(0, now);
+      } else {
+        this.masterGain.gain.setTargetAtTime(0.72, now, 0.03);
+      }
     }
   }
 
@@ -38,6 +59,7 @@ export class ArcadeAudio {
 
   unlock(): void {
     if (typeof window === 'undefined') return;
+    this.installGestureUnlock();
     const AudioCtx =
       window.AudioContext ||
       (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
@@ -58,12 +80,148 @@ export class ArcadeAudio {
         this.sfxGain.gain.value = 0.65;
         this.sfxGain.connect(this.masterGain);
 
+        // Gentle bus compressor keeps layered SFX from clipping / fatiguing
+        try {
+          const comp = this.ctx.createDynamicsCompressor();
+          comp.threshold.value = -14;
+          comp.knee.value = 12;
+          comp.ratio.value = 4;
+          comp.attack.value = 0.005;
+          comp.release.value = 0.15;
+          this.masterGain.disconnect();
+          this.masterGain.connect(comp);
+          comp.connect(this.ctx.destination);
+        } catch {
+          // keep direct connection
+        }
+
+        this.setupDynamicLayers();
         this.startMusicLoop();
       } catch {
         this.ctx = null;
       }
-    } else if (this.ctx.state === 'suspended') {
+    }
+    if (this.ctx && this.ctx.state !== 'running') {
       void this.ctx.resume().catch(() => {});
+    }
+    this.playSilentUnlockBuffer();
+  }
+
+  /**
+   * iOS Safari only lets audio start inside a user gesture. Listen (capture) for the
+   * first touch/pointer/key anywhere and unlock/resume; keep listening so audio
+   * recovers after interruptions (calls, backgrounding, screen lock).
+   */
+  private installGestureUnlock(): void {
+    if (this.gestureInstalled || typeof window === 'undefined') return;
+    this.gestureInstalled = true;
+    const handler = () => {
+      this.unlock();
+    };
+    const opts: AddEventListenerOptions = { passive: true, capture: true };
+    window.addEventListener('pointerdown', handler, opts);
+    window.addEventListener('touchend', handler, opts);
+    window.addEventListener('touchstart', handler, opts);
+    window.addEventListener('keydown', handler, opts);
+    window.addEventListener('click', handler, opts);
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible' && this.ctx && this.ctx.state !== 'running') {
+        void this.ctx.resume().catch(() => {});
+      }
+    });
+  }
+
+  /** iOS: playing a 1-sample silent buffer inside the gesture fully unlocks Web Audio. */
+  private playSilentUnlockBuffer(): void {
+    if (!this.ctx || this.silentUnlocked) return;
+    try {
+      const buf = this.ctx.createBuffer(1, 1, 22050);
+      const src = this.ctx.createBufferSource();
+      src.buffer = buf;
+      src.connect(this.ctx.destination);
+      src.start(0);
+      this.silentUnlocked = true;
+    } catch {
+      // ignore
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Dynamic layers: engine hum scaled with speed/boost, drift charge tone
+  // -------------------------------------------------------------------------
+  private setupDynamicLayers(): void {
+    if (!this.ctx || !this.sfxGain || this.engineOsc) return;
+    try {
+      const ctx = this.ctx;
+      this.engineFilter = ctx.createBiquadFilter();
+      this.engineFilter.type = 'lowpass';
+      this.engineFilter.frequency.value = 520;
+      this.engineFilter.Q.value = 0.8;
+
+      this.engineGain = ctx.createGain();
+      this.engineGain.gain.value = 0;
+      this.engineFilter.connect(this.engineGain);
+      this.engineGain.connect(this.sfxGain);
+
+      this.engineOsc = ctx.createOscillator();
+      this.engineOsc.type = 'sawtooth';
+      this.engineOsc.frequency.value = 62;
+      this.engineOsc.connect(this.engineFilter);
+      this.engineOsc.start();
+
+      this.engineOsc2 = ctx.createOscillator();
+      this.engineOsc2.type = 'triangle';
+      this.engineOsc2.frequency.value = 93;
+      const g2 = ctx.createGain();
+      g2.gain.value = 0.5;
+      this.engineOsc2.connect(g2);
+      g2.connect(this.engineFilter);
+      this.engineOsc2.start();
+
+      this.driftGain = ctx.createGain();
+      this.driftGain.gain.value = 0;
+      this.driftGain.connect(this.sfxGain);
+      this.driftOsc = ctx.createOscillator();
+      this.driftOsc.type = 'triangle';
+      this.driftOsc.frequency.value = 520;
+      this.driftOsc.connect(this.driftGain);
+      this.driftOsc.start();
+
+      if (this.dynTimer === null) {
+        this.dynTimer = window.setInterval(() => this.updateDynamicLayers(), 70);
+      }
+    } catch {
+      // dynamic layers are optional
+    }
+  }
+
+  private updateDynamicLayers(): void {
+    if (!this.ctx || !this.engineGain || !this.engineOsc) return;
+    const now = this.ctx.currentTime;
+    const ds = typeof document !== 'undefined' ? document.documentElement.dataset : {};
+    const racing = this.racingIntensity && ds.scRace === '1';
+    const audible = racing && !this.muted && this.ctx.state === 'running';
+
+    const speed = Number(ds.scSpeed ?? '0');
+    const norm = Number.isFinite(speed) ? Math.max(0, Math.min(1, (speed - 20) / 100)) : 0.3;
+    const boosting = ds.scBoost === '1';
+
+    const baseFreq = 56 + norm * 58 + (boosting ? 16 : 0);
+    this.engineOsc.frequency.setTargetAtTime(baseFreq, now, 0.12);
+    this.engineOsc2?.frequency.setTargetAtTime(baseFreq * 1.5, now, 0.12);
+    this.engineFilter?.frequency.setTargetAtTime(420 + norm * 900 + (boosting ? 500 : 0), now, 0.15);
+    const targetGain = audible ? 0.035 + norm * 0.035 + (boosting ? 0.015 : 0) : 0;
+    this.engineGain.gain.setTargetAtTime(targetGain, now, audible ? 0.2 : 0.08);
+
+    // Drift charge tone: rises with drift tier while drift sparks keep arriving
+    if (this.driftGain && this.driftOsc) {
+      const drifting = performance.now() - this.lastDriftSeenAt < 260 && this.lastDriftTier > 0;
+      const tier = this.lastDriftTier;
+      const dg = audible && drifting ? (tier >= 3 ? 0.058 : tier >= 2 ? 0.05 : 0.035) : 0;
+      this.driftGain.gain.setTargetAtTime(dg, now, dg > 0 ? 0.08 : 0.06);
+      if (drifting) {
+        this.driftOsc.frequency.setTargetAtTime(tier >= 3 ? 1175 : tier >= 2 ? 880 : 590, now, 0.1);
+      }
     }
   }
 
@@ -195,7 +353,8 @@ export class ArcadeAudio {
     if (!this.ready()) return;
     const t = this.ctx!.currentTime;
     this.tone(260, 'sine', 0.28, 0.26, this.sfxGain!, t, undefined, 780);
-    this.noiseBurst(0.24, 0.16, 1200, this.sfxGain!, t);
+    this.tone(520, 'triangle', 0.3, 0.1, this.sfxGain!, t + 0.06, undefined, 300);
+    this.noiseBurst(0.3, 0.16, 1200, this.sfxGain!, t);
   }
 
   playRing(combo: number): void {
@@ -205,6 +364,7 @@ export class ArcadeAudio {
     const base = scale[Math.min(scale.length - 1, Math.max(0, combo - 1))]!;
     this.tone(base, 'triangle', 0.18, 0.28, this.sfxGain!, t);
     this.tone(base * 1.5, 'sine', 0.22, 0.2, this.sfxGain!, t + 0.055);
+    this.tone(base * 2, 'sine', 0.3, 0.08, this.sfxGain!, t + 0.1);
   }
 
   playBoostPad(): void {
@@ -219,6 +379,8 @@ export class ArcadeAudio {
     const now = performance.now();
     if (now - this.lastDriftSfxAt < 180) return;
     this.lastDriftSfxAt = now;
+    this.lastDriftSeenAt = now;
+    this.lastDriftTier = tier;
     const t = this.ctx!.currentTime;
     this.noiseBurst(0.08, tier >= 2 ? 0.11 : 0.07, tier >= 2 ? 3200 : 4400, this.sfxGain!, t);
     if (tier >= 2) {
@@ -231,6 +393,10 @@ export class ArcadeAudio {
     const t = this.ctx!.currentTime;
     const start = tier >= 2 ? 440 : 340;
     this.tone(start, 'sawtooth', 0.24, 0.22, this.sfxGain!, t, 2600, start * 2.4);
+    this.noiseBurst(tier >= 2 ? 0.32 : 0.24, 0.12, 1400, this.sfxGain!, t);
+    if (tier >= 2) {
+      this.tone(start * 1.5, 'triangle', 0.3, 0.12, this.sfxGain!, t + 0.05, undefined, start * 3.2);
+    }
   }
 
   playCratePickup(): void {
@@ -336,9 +502,41 @@ export class ArcadeAudio {
       clearInterval(this.musicTimer);
       this.musicTimer = null;
     }
+    if (this.dynTimer !== null) {
+      clearInterval(this.dynTimer);
+      this.dynTimer = null;
+    }
+    for (const o of [this.engineOsc, this.engineOsc2, this.driftOsc]) {
+      try {
+        o?.stop();
+      } catch {
+        // ignore
+      }
+    }
+    this.engineOsc = null;
+    this.engineOsc2 = null;
+    this.driftOsc = null;
     if (this.ctx) {
       void this.ctx.close().catch(() => {});
       this.ctx = null;
     }
+  }
+}
+
+const MUTE_KEY = 'skycapy.muted';
+
+function readStoredMute(): boolean {
+  try {
+    return typeof window !== 'undefined' && window.localStorage.getItem(MUTE_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function writeStoredMute(muted: boolean): void {
+  try {
+    window.localStorage.setItem(MUTE_KEY, muted ? '1' : '0');
+  } catch {
+    // storage unavailable — ignore
   }
 }

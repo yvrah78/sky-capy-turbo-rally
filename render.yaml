@@ -15,3 +15,6 @@ services:
         value: "22"
       - key: ALLOWED_ORIGINS
         value: https://sky-capy-turbo-rally.onrender.com
+      # NODE_ENV=production makes npm ci skip devDependencies (vite, typescript), so the build failed with "vite: not found".
+      - key: NPM_CONFIG_INCLUDE
+        value: dev

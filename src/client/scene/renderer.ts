@@ -2,7 +2,8 @@ import * as THREE from 'three';
 import { DEFAULT_TRACK, SkyTrack } from '../../shared/track.js';
 import type { GameEvent, PilotId, RaceSnapshotPayload, SnapshotRacer } from '../../shared/types.js';
 import { createHoverKart, type KartVisual } from './karts.js';
-import { createSkyEnvironment, type SkyEnvironment } from './skyDome.js';
+import { createSkyEnvironment, SKY_HORIZON_COLOR, SKY_SUN_DIRECTION, type SkyEnvironment } from './skyDome.js';
+import { setTextureAnisotropy } from './textures.js';
 import { RaceVfx } from './vfx.js';
 import { createSkyWorld, type WorldVisuals } from './world.js';
 
@@ -44,6 +45,13 @@ export class GameRenderer {
   private camInitialized = false;
   private shakeIntensity = 0;
   private currentFov = 62;
+  private camRoll = 0;
+  private readonly isMobile: boolean;
+  private readonly maxPixelRatio: number;
+  private pixelRatio: number;
+  private perfAccum = 0;
+  private perfFrames = 0;
+  private perfCooldown = 3;
   private elapsed = 0;
   private lastFrameMs = performance.now();
   private rafId: number | null = null;
@@ -52,7 +60,11 @@ export class GameRenderer {
   constructor(container: HTMLElement, track: SkyTrack = DEFAULT_TRACK) {
     this.track = track;
     this.scene = new THREE.Scene();
-    this.scene.fog = new THREE.FogExp2(0xf9a47a, 0.00145);
+    // Warm peach haze matched to the sky horizon for soft aerial perspective
+    this.scene.fog = new THREE.FogExp2(SKY_HORIZON_COLOR, 0.0012);
+
+    this.isMobile =
+      typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches;
 
     this.camera = new THREE.PerspectiveCamera(
       62,
@@ -66,24 +78,32 @@ export class GameRenderer {
       powerPreference: 'high-performance',
       alpha: false,
     });
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    // Cap pixel ratio at 2; touch devices start at 1.75 and may adapt down to 1.0 if frames run long.
+    this.maxPixelRatio = Math.min(window.devicePixelRatio || 1, this.isMobile ? 1.75 : 2);
+    this.pixelRatio = this.maxPixelRatio;
+    this.renderer.setPixelRatio(this.pixelRatio);
+    setTextureAnisotropy(this.renderer.capabilities.getMaxAnisotropy());
     this.renderer.setSize(container.clientWidth || window.innerWidth, container.clientHeight || window.innerHeight);
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.12;
+    this.renderer.toneMappingExposure = 0.91;
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     container.appendChild(this.renderer.domElement);
 
-    // Rich golden-hour + neon-twilight lighting rig
-    const hemi = new THREE.HemisphereLight(0xffe0b2, 0x3b2f63, 1.35);
+    // Golden-hour lighting rig: cool teal sky fill + warm ground bounce, warm sun key
+    // aligned with the sky sun disc, and a soft cool rim from behind for cheerful separation.
+    const hemi = new THREE.HemisphereLight(0xa6e6f2, 0xffc79a, 1.25);
     this.scene.add(hemi);
 
-    const sun = new THREE.DirectionalLight(0xfff1d0, 1.85);
-    sun.position.set(160, 130, -180);
+    const sun = new THREE.DirectionalLight(0xffe3b8, 2.15);
+    sun.position.copy(SKY_SUN_DIRECTION).multiplyScalar(320);
     this.scene.add(sun);
 
-    const rim = new THREE.DirectionalLight(0x38bdf8, 0.72);
-    rim.position.set(-140, 60, 150);
+    const rim = new THREE.DirectionalLight(0x9fd8ff, 0.62);
+    rim.position.copy(SKY_SUN_DIRECTION).multiplyScalar(-260).setY(90);
     this.scene.add(rim);
+
+    const fill = new THREE.AmbientLight(0xffe8d2, 0.22);
+    this.scene.add(fill);
 
     // Build Sky Dome, Canyon Sea, Sky-Archipelago Track & VFX
     this.sky = createSkyEnvironment();
@@ -281,6 +301,7 @@ export class GameRenderer {
 
       this.updateScene(dt, now);
       this.renderer.render(this.scene, this.camera);
+      this.adaptResolution(dt);
     };
     this.rafId = requestAnimationFrame(tick);
   }
@@ -306,6 +327,36 @@ export class GameRenderer {
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(w, h);
   };
+
+  /**
+   * Gentle adaptive resolution on touch devices: if the average frame time stays above
+   * ~24 ms for 2 s, step pixel ratio down by 0.25 (min 1.0); if it stays under ~14 ms
+   * for 6 s, step back up. Never exceeds the initial cap. Desktop stays fixed.
+   */
+  private adaptResolution(dt: number): void {
+    if (!this.isMobile) return;
+    this.perfCooldown -= dt;
+    this.perfAccum += dt;
+    this.perfFrames++;
+    if (this.perfAccum < 2) return;
+    const avg = this.perfAccum / Math.max(1, this.perfFrames);
+    this.perfAccum = 0;
+    this.perfFrames = 0;
+    if (this.perfCooldown > 0) return;
+
+    let next = this.pixelRatio;
+    if (avg > 0.024 && this.pixelRatio > 1.0) {
+      next = Math.max(1.0, this.pixelRatio - 0.25);
+    } else if (avg < 0.014 && this.pixelRatio < this.maxPixelRatio) {
+      next = Math.min(this.maxPixelRatio, this.pixelRatio + 0.25);
+    }
+    if (next !== this.pixelRatio) {
+      this.pixelRatio = next;
+      this.renderer.setPixelRatio(next);
+      this.handleResize();
+      this.perfCooldown = next < this.maxPixelRatio ? 6 : 3;
+    }
+  }
 
   private updateScene(dt: number, nowMs: number): void {
     this.sky.update(this.elapsed);
@@ -488,8 +539,17 @@ export class GameRenderer {
       this.camera.position.set(this.camPos.x + shakeX, this.camPos.y + shakeY, this.camPos.z);
       this.camera.lookAt(this.camLook);
 
-      // Dynamic FOV punch on boost / Turbo Pepper!
-      const targetFov = st.pepperTimer > 0 ? 84 : st.boostTimer > 0 ? 75 : 64;
+      // Smooth chase-camera banking: roll gently with the kart's bank angle for a joyful lean
+      const targetRoll = THREE.MathUtils.clamp(st.bankAngle * 0.32, -0.22, 0.22);
+      this.camRoll += (targetRoll - this.camRoll) * (1 - Math.exp(-dt * 5));
+      if (Math.abs(this.camRoll) > 0.0005) {
+        this.camera.rotateZ(this.camRoll);
+      }
+
+      // Dynamic FOV punch on boost / Turbo Pepper, plus a subtle speed-based widening
+      const speedKick = THREE.MathUtils.clamp((st.speed - 66) / 56, 0, 1) * 4;
+      const targetFov =
+        (st.pepperTimer > 0 ? 84 : st.boostTimer > 0 ? 75 : 64) + (st.pepperTimer > 0 ? 0 : speedKick);
       this.currentFov += (targetFov - this.currentFov) * Math.min(1, dt * 7);
       this.camera.fov = this.currentFov;
       this.camera.updateProjectionMatrix();

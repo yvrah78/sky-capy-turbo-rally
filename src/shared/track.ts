@@ -181,7 +181,7 @@ export class SkyTrack {
       const flatUp = normalize(cross(flatRight, tangent));
 
       // Smooth subtle banking up to ~11 degrees in tight curves
-      const bank = Math.max(-0.2, Math.min(0.2, curvatures[i]! * 1.15));
+      const bank = Math.max(-0.2, Math.min(0.2, -curvatures[i]! * 1.15));
       const cosB = Math.cos(bank);
       const sinB = Math.sin(bank);
       const right = normalize(add(scale(flatRight, cosB), scale(flatUp, sinB)));

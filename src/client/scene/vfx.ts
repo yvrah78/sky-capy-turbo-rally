@@ -521,8 +521,8 @@ export class RaceVfx {
     }
 
     // Rebuild ribbon geometry (camera-independent: ribbon width along wing axis)
-    this.writeRibbon(pair.leftRibbonPos, pair.leftPts, _v2, boostActive ? 0.42 : 0.22);
-    this.writeRibbon(pair.rightRibbonPos, pair.rightPts, _v2, boostActive ? 0.42 : 0.22);
+    this.writeRibbon(pair.leftRibbonPos, pair.leftPts, _v2, boostActive ? 0.20 : 0.10);
+    this.writeRibbon(pair.rightRibbonPos, pair.rightPts, _v2, boostActive ? 0.20 : 0.10);
 
     (pair.leftLine.geometry.attributes.position as THREE.BufferAttribute).needsUpdate = true;
     (pair.rightLine.geometry.attributes.position as THREE.BufferAttribute).needsUpdate = true;
@@ -534,15 +534,15 @@ export class RaceVfx {
     const col = boostActive ? 0xffe066 : 0xbef8ff;
     lm.color.setHex(col);
     rm.color.setHex(col);
-    lm.opacity = boostActive ? 0.95 : 0.5;
-    rm.opacity = boostActive ? 0.95 : 0.5;
+    lm.opacity = boostActive ? 0.62 : 0.30;
+    rm.opacity = boostActive ? 0.62 : 0.30;
 
     const lrb = pair.leftRibbon.material as THREE.MeshBasicMaterial;
     const rrb = pair.rightRibbon.material as THREE.MeshBasicMaterial;
     const rcol = boostActive ? 0xffc247 : 0x9ff3ff;
     lrb.color.setHex(rcol);
     rrb.color.setHex(rcol);
-    const rop = boostActive ? 0.55 : 0.22;
+    const rop = boostActive ? 0.22 : 0.10;
     lrb.opacity = rop;
     rrb.opacity = rop;
 

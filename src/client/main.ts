@@ -250,7 +250,7 @@ function bootstrap(): void {
     }
     inputAccum += dt;
     if (inputAccum >= 0.05) {
-      inputAccum = 0;
+      inputAccum = Math.min(0.05, inputAccum - 0.05);
       network.sendInput(controls.sampleInput());
     }
   });

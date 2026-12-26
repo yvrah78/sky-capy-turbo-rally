@@ -10,9 +10,21 @@ import { createSkyWorld, type WorldVisuals } from './world.js';
 export type SceneMode = 'showroom' | 'race' | 'podium';
 
 interface InterpRacer {
-  prev: SnapshotRacer;
   next: SnapshotRacer;
   kart: KartVisual;
+  // Continuous rendered state (never snaps backward on network jitter)
+  visS: number;
+  visLat: number;
+  visAlt: number;
+  visBank: number;
+  visPitch: number;
+  visHeading: number;
+  visSpeed: number;
+  // Derived velocities from latest server interval (for gentle extrapolation between 20 Hz ticks)
+  velS: number;
+  velLat: number;
+  velAlt: number;
+  initialized: boolean;
 }
 
 export class GameRenderer {
@@ -52,10 +64,28 @@ export class GameRenderer {
   private perfAccum = 0;
   private perfFrames = 0;
   private perfCooldown = 3;
+  private smoothSnapshotIntervalSec = 0.05;
   private elapsed = 0;
   private lastFrameMs = performance.now();
   private rafId: number | null = null;
   private onFrameHook: ((dt: number) => void) | null = null;
+
+  // Reusable per-frame scratch math objects (avoids GC micro-stutters on Android tablets)
+  private readonly _pos = new THREE.Vector3();
+  private readonly _forward = new THREE.Vector3();
+  private readonly _up = new THREE.Vector3();
+  private readonly _right = new THREE.Vector3();
+  private readonly _localX = new THREE.Vector3();
+  private readonly _basis = new THREE.Matrix4();
+  private readonly _leftTip = new THREE.Vector3();
+  private readonly _rightTip = new THREE.Vector3();
+  private readonly _sparkPos = new THREE.Vector3();
+  private readonly _focusPos = new THREE.Vector3();
+  private readonly _focusFwd = new THREE.Vector3();
+  private readonly _focusRight = new THREE.Vector3();
+  private readonly _focusUp = new THREE.Vector3();
+  private readonly _desiredCam = new THREE.Vector3();
+  private readonly _desiredLook = new THREE.Vector3();
 
   constructor(container: HTMLElement, track: SkyTrack = DEFAULT_TRACK) {
     this.track = track;
@@ -190,8 +220,16 @@ export class GameRenderer {
   }
 
   applySnapshot(snapshot: RaceSnapshotPayload): void {
+    const now = performance.now();
+    if (this.snapshotReceivedAt > 0) {
+      const intervalSec = (now - this.snapshotReceivedAt) / 1000;
+      if (intervalSec > 0.018 && intervalSec < 0.25) {
+        this.smoothSnapshotIntervalSec =
+          this.smoothSnapshotIntervalSec * 0.78 + intervalSec * 0.22;
+      }
+    }
     this.latestSnapshot = snapshot;
-    this.snapshotReceivedAt = performance.now();
+    this.snapshotReceivedAt = now;
 
     this.inactiveCrates = new Set(snapshot.inactiveCrates);
     this.inactivePinatas = new Set(snapshot.inactivePinatas);
@@ -201,7 +239,28 @@ export class GameRenderer {
       activeIds.add(r.id);
       const existing = this.racerMap.get(r.id);
       if (existing) {
-        existing.prev = existing.next;
+        const prev = existing.next;
+        const rawDs = this.track.signedDeltaS(prev.s, r.s);
+        const dtEst = Math.max(0.03, Math.min(0.15, this.smoothSnapshotIntervalSec));
+        // If rematch / large teleport, snap cleanly instead of sliding across the circuit
+        if (!existing.initialized || Math.abs(rawDs) > 45) {
+          existing.visS = r.s;
+          existing.visLat = r.lateral;
+          existing.visAlt = r.altitude;
+          existing.visBank = r.bankAngle;
+          existing.visPitch = r.pitchAngle;
+          existing.visHeading = r.headingOffset;
+          existing.visSpeed = r.speed;
+          existing.velS = r.speed;
+          existing.velLat = 0;
+          existing.velAlt = 0;
+          existing.initialized = true;
+        } else {
+          const measVelS = rawDs / dtEst;
+          existing.velS = Math.abs(r.speed - measVelS) < 35 ? r.speed * 0.55 + measVelS * 0.45 : r.speed;
+          existing.velLat = Math.max(-42, Math.min(42, (r.lateral - prev.lateral) / dtEst));
+          existing.velAlt = Math.max(-20, Math.min(20, (r.altitude - prev.altitude) / dtEst));
+        }
         existing.next = r;
         if (existing.kart.pilot !== r.pilot) {
           this.scene.remove(existing.kart.root);
@@ -213,7 +272,21 @@ export class GameRenderer {
         const kart = createHoverKart(r.pilot);
         kart.root.visible = this.mode === 'race';
         this.scene.add(kart.root);
-        this.racerMap.set(r.id, { prev: r, next: r, kart });
+        this.racerMap.set(r.id, {
+          next: r,
+          kart,
+          visS: r.s,
+          visLat: r.lateral,
+          visAlt: r.altitude,
+          visBank: r.bankAngle,
+          visPitch: r.pitchAngle,
+          visHeading: r.headingOffset,
+          visSpeed: r.speed,
+          velS: r.speed,
+          velLat: 0,
+          velAlt: 0,
+          initialized: true,
+        });
       }
     }
 
@@ -407,8 +480,8 @@ export class GameRenderer {
       this.camera.lookAt(anchor.x - 2.65, anchor.y + 0.65, anchor.z);
     }
 
-    if (Math.abs(this.currentFov - 52) > 0.2) {
-      this.currentFov += (52 - this.currentFov) * Math.min(1, dt * 5);
+    if (Math.abs(this.currentFov - 52) > 0.15) {
+      this.currentFov += (52 - this.currentFov) * (1 - Math.exp(-5 * dt));
       this.camera.fov = this.currentFov;
       this.camera.updateProjectionMatrix();
     }
@@ -418,49 +491,61 @@ export class GameRenderer {
     const snap = this.latestSnapshot;
     if (!snap) return;
 
-    // 20 Hz server tick = 50ms interval; interpolate cleanly with slight cap
-    const alpha = Math.max(0, Math.min(1.15, (nowMs - this.snapshotReceivedAt) / 50));
+    // Gentle bounded dead-reckoning beyond latest server arrival (never snaps back or freezes on jitter)
+    const elapsedSinceSnap = Math.max(0, Math.min(0.11, (nowMs - this.snapshotReceivedAt) / 1000));
+    const racing = snap.phase === 'racing';
 
-    let focusRacer: {
-      pos: THREE.Vector3;
-      tangent: THREE.Vector3;
-      right: THREE.Vector3;
-      up: THREE.Vector3;
-      state: SnapshotRacer;
-    } | null = null;
-
-    const leftTip = new THREE.Vector3();
-    const rightTip = new THREE.Vector3();
+    let hasFocus = false;
+    let focusState: SnapshotRacer | null = null;
+    let focusBank = 0;
+    let focusSpeed = 0;
 
     for (const [id, entry] of this.racerMap.entries()) {
-      const a = entry.prev;
       const b = entry.next;
+      const isLocal = id === this.localPlayerId;
 
-      // Wrap-safe arc-length interpolation across start/finish line
-      const ds = this.track.signedDeltaS(a.s, b.s);
-      const interpS = this.track.wrapS(a.s + ds * alpha);
-      const interpLat = a.lateral + (b.lateral - a.lateral) * alpha;
-      const interpAlt = a.altitude + (b.altitude - a.altitude) * alpha;
+      // Extrapolate smoothly along last server velocity while racing, then exponentially converge visual state
+      const predTime = racing ? elapsedSinceSnap : 0;
+      const predS = this.track.wrapS(b.s + entry.velS * predTime);
+      const predLat = Math.max(-18, Math.min(18, b.lateral + entry.velLat * predTime * 0.55));
+      const predAlt = Math.max(1.6, Math.min(10.2, b.altitude + entry.velAlt * predTime * 0.55));
 
-      const f = this.track.sampleAt(interpS);
-      const pos = new THREE.Vector3(
-        f.pos.x + f.right.x * interpLat + f.up.x * interpAlt,
-        f.pos.y + f.right.y * interpLat + f.up.y * interpAlt,
-        f.pos.z + f.right.z * interpLat + f.up.z * interpAlt,
+      const kS = 1 - Math.exp(-(isLocal ? 20 : 14) * dt);
+      const kLat = 1 - Math.exp(-(isLocal ? 17 : 12) * dt);
+      const kAtt = 1 - Math.exp(-(isLocal ? 16 : 11) * dt);
+
+      const errS = this.track.signedDeltaS(entry.visS, predS);
+      if (Math.abs(errS) > 45) {
+        entry.visS = predS;
+      } else {
+        entry.visS = this.track.wrapS(entry.visS + errS * kS);
+      }
+      entry.visLat += (predLat - entry.visLat) * kLat;
+      entry.visAlt += (predAlt - entry.visAlt) * kLat;
+      entry.visBank += (b.bankAngle - entry.visBank) * kAtt;
+      entry.visPitch += (b.pitchAngle - entry.visPitch) * kAtt;
+      entry.visHeading += (b.headingOffset - entry.visHeading) * kAtt;
+      entry.visSpeed += (b.speed - entry.visSpeed) * kAtt;
+
+      const f = this.track.sampleAt(entry.visS);
+      this._pos.set(
+        f.pos.x + f.right.x * entry.visLat + f.up.x * entry.visAlt,
+        f.pos.y + f.right.y * entry.visLat + f.up.y * entry.visAlt,
+        f.pos.z + f.right.z * entry.visLat + f.up.z * entry.visAlt,
       );
-      const forward = new THREE.Vector3(f.tangent.x, f.tangent.y, f.tangent.z);
-      const up = new THREE.Vector3(f.up.x, f.up.y, f.up.z);
-      const right = new THREE.Vector3(f.right.x, f.right.y, f.right.z);
-      const localX = new THREE.Vector3().crossVectors(up, forward).normalize();
-      const basis = new THREE.Matrix4().makeBasis(localX, up, forward);
+      this._forward.set(f.tangent.x, f.tangent.y, f.tangent.z);
+      this._up.set(f.up.x, f.up.y, f.up.z);
+      this._right.set(f.right.x, f.right.y, f.right.z);
+      this._localX.crossVectors(this._up, this._forward).normalize();
+      this._basis.makeBasis(this._localX, this._up, this._forward);
 
-      entry.kart.root.position.copy(pos);
-      entry.kart.root.quaternion.setFromRotationMatrix(basis);
+      entry.kart.root.position.copy(this._pos);
+      entry.kart.root.quaternion.setFromRotationMatrix(this._basis);
 
       const boostActive = b.boostTimer > 0;
       const pepperActive = b.pepperTimer > 0;
       entry.kart.update(dt, this.elapsed, {
-        speed: b.speed,
+        speed: entry.visSpeed,
         boostActive,
         pepperActive,
         rollTimer: b.rollTimer,
@@ -468,91 +553,106 @@ export class GameRenderer {
         stunTimer: b.stunTimer,
         jamTimer: b.jamTimer,
         shields: b.shields,
-        bankAngle: a.bankAngle + (b.bankAngle - a.bankAngle) * Math.min(1, alpha),
-        pitchAngle: a.pitchAngle + (b.pitchAngle - a.pitchAngle) * Math.min(1, alpha),
-        headingOffset: a.headingOffset + (b.headingOffset - a.headingOffset) * Math.min(1, alpha),
+        bankAngle: entry.visBank,
+        pitchAngle: entry.visPitch,
+        headingOffset: entry.visHeading,
       });
 
-      // Dual wingtip contrails & drift sparks!
+      // Dual wingtip contrails & drift sparks (reusing scratch vectors — zero GC churn)
       entry.kart.root.updateMatrixWorld(true);
-      entry.kart.leftWingTip.getWorldPosition(leftTip);
-      entry.kart.rightWingTip.getWorldPosition(rightTip);
-      this.vfx.updateContrail(id, leftTip, rightTip, boostActive || pepperActive);
+      entry.kart.leftWingTip.getWorldPosition(this._leftTip);
+      entry.kart.rightWingTip.getWorldPosition(this._rightTip);
+      this.vfx.updateContrail(id, this._leftTip, this._rightTip, boostActive || pepperActive);
 
-      if (b.driftTier > 0 && Math.random() < 0.7) {
-        const sparkPos = pos.clone().addScaledVector(up, -0.5).addScaledVector(forward, -1.6);
-        this.vfx.spawnDriftSpark(sparkPos, b.driftTier);
+      if (b.driftTier > 0 && Math.random() < 0.65) {
+        this._sparkPos
+          .copy(this._pos)
+          .addScaledVector(this._up, -0.5)
+          .addScaledVector(this._forward, -1.6);
+        this.vfx.spawnDriftSpark(this._sparkPos, b.driftTier);
       }
 
-      if (id === this.localPlayerId || (!focusRacer && !b.isBot)) {
-        focusRacer = { pos, tangent: forward, right, up, state: b };
+      if (isLocal || (!hasFocus && !b.isBot)) {
+        hasFocus = true;
+        focusState = b;
+        focusBank = entry.visBank;
+        focusSpeed = entry.visSpeed;
+        this._focusPos.copy(this._pos);
+        this._focusFwd.copy(this._forward);
+        this._focusRight.copy(this._right);
+        this._focusUp.copy(this._up);
       }
     }
 
     // Fallback focus if spectating
-    if (!focusRacer && this.racerMap.size > 0) {
+    if (!hasFocus && this.racerMap.size > 0) {
       const first = this.racerMap.values().next().value!;
-      const f = this.track.sampleAt(first.next.s);
-      focusRacer = {
-        pos: first.kart.root.position.clone(),
-        tangent: new THREE.Vector3(f.tangent.x, f.tangent.y, f.tangent.z),
-        right: new THREE.Vector3(f.right.x, f.right.y, f.right.z),
-        up: new THREE.Vector3(f.up.x, f.up.y, f.up.z),
-        state: first.next,
-      };
+      const f = this.track.sampleAt(first.visS);
+      hasFocus = true;
+      focusState = first.next;
+      focusBank = first.visBank;
+      focusSpeed = first.visSpeed;
+      this._focusPos.copy(first.kart.root.position);
+      this._focusFwd.set(f.tangent.x, f.tangent.y, f.tangent.z);
+      this._focusRight.set(f.right.x, f.right.y, f.right.z);
+      this._focusUp.set(f.up.x, f.up.y, f.up.z);
     }
 
     // Sync projectiles & Sticky Jam Cloud hazards
     this.vfx.syncProjectilesAndHazards(snap.projectiles, snap.hazards, this.elapsed);
 
-    // Update dynamic Star-Fox + Mario-Kart chase camera!
-    if (focusRacer) {
-      const st = focusRacer.state;
-      const distBack = st.pepperTimer > 0 ? 15.2 : st.boostTimer > 0 ? 14.0 : 12.6;
-      const heightUp = 4.6;
-      const desiredCam = focusRacer.pos
-        .clone()
-        .addScaledVector(focusRacer.tangent, -distBack)
-        .addScaledVector(focusRacer.up, heightUp)
-        .addScaledVector(focusRacer.right, -st.bankAngle * 2.2);
+    // Dynamic chase camera: closer heroic framing + smoothed bankAngle (zero 20 Hz wobble)
+    if (hasFocus && focusState) {
+      const distBack = focusState.pepperTimer > 0 ? 12.6 : focusState.boostTimer > 0 ? 11.4 : 10.2;
+      const heightUp = focusState.pepperTimer > 0 ? 4.3 : 3.9;
+      this._desiredCam
+        .copy(this._focusPos)
+        .addScaledVector(this._focusFwd, -distBack)
+        .addScaledVector(this._focusUp, heightUp)
+        .addScaledVector(this._focusRight, focusBank * 1.9);
 
-      const desiredLook = focusRacer.pos
-        .clone()
-        .addScaledVector(focusRacer.tangent, 24)
-        .addScaledVector(focusRacer.up, 1.3);
+      this._desiredLook
+        .copy(this._focusPos)
+        .addScaledVector(this._focusFwd, 22)
+        .addScaledVector(this._focusUp, 1.05);
 
       if (!this.camInitialized) {
-        this.camPos.copy(desiredCam);
-        this.camLook.copy(desiredLook);
+        this.camPos.copy(this._desiredCam);
+        this.camLook.copy(this._desiredLook);
         this.camInitialized = true;
       } else {
-        const smooth = 1 - Math.exp(-dt * 9.5);
-        this.camPos.lerp(desiredCam, smooth);
-        this.camLook.lerp(desiredLook, 1 - Math.exp(-dt * 12));
+        const camPosSmooth = 1 - Math.exp(-11 * dt);
+        const camLookSmooth = 1 - Math.exp(-13.5 * dt);
+        this.camPos.lerp(this._desiredCam, camPosSmooth);
+        this.camLook.lerp(this._desiredLook, camLookSmooth);
       }
 
       // Subtle camera shake on impacts
       this.shakeIntensity = Math.max(0, this.shakeIntensity - dt * 2.8);
-      const shakeX = (Math.random() - 0.5) * this.shakeIntensity * 1.1;
-      const shakeY = (Math.random() - 0.5) * this.shakeIntensity * 1.1;
+      const shakeX = this.shakeIntensity > 0 ? (Math.random() - 0.5) * this.shakeIntensity * 0.95 : 0;
+      const shakeY = this.shakeIntensity > 0 ? (Math.random() - 0.5) * this.shakeIntensity * 0.95 : 0;
 
       this.camera.position.set(this.camPos.x + shakeX, this.camPos.y + shakeY, this.camPos.z);
       this.camera.lookAt(this.camLook);
 
-      // Smooth chase-camera banking: roll gently with the kart's bank angle for a joyful lean
-      const targetRoll = THREE.MathUtils.clamp(st.bankAngle * 0.32, -0.22, 0.22);
-      this.camRoll += (targetRoll - this.camRoll) * (1 - Math.exp(-dt * 5));
+      // Gentle chase-camera banking tied to the smoothed bank angle
+      const targetRoll = THREE.MathUtils.clamp(-focusBank * 0.24, -0.16, 0.16);
+      this.camRoll += (targetRoll - this.camRoll) * (1 - Math.exp(-6.5 * dt));
       if (Math.abs(this.camRoll) > 0.0005) {
         this.camera.rotateZ(this.camRoll);
       }
 
-      // Dynamic FOV punch on boost / Turbo Pepper, plus a subtle speed-based widening
-      const speedKick = THREE.MathUtils.clamp((st.speed - 66) / 56, 0, 1) * 4;
+      // Frame-rate-independent FOV punch on boost / Turbo Pepper (only rebuild matrix when changed)
+      const speedKick = THREE.MathUtils.clamp((focusSpeed - 66) / 56, 0, 1) * 3.5;
       const targetFov =
-        (st.pepperTimer > 0 ? 84 : st.boostTimer > 0 ? 75 : 64) + (st.pepperTimer > 0 ? 0 : speedKick);
-      this.currentFov += (targetFov - this.currentFov) * Math.min(1, dt * 7);
-      this.camera.fov = this.currentFov;
-      this.camera.updateProjectionMatrix();
+        (focusState.pepperTimer > 0 ? 78 : focusState.boostTimer > 0 ? 71 : 62) +
+        (focusState.pepperTimer > 0 ? 0 : speedKick);
+      const prevFov = this.currentFov;
+      this.currentFov += (targetFov - this.currentFov) * (1 - Math.exp(-7 * dt));
+      if (Math.abs(this.currentFov - prevFov) > 0.02) {
+        this.camera.fov = this.currentFov;
+        this.camera.updateProjectionMatrix();
+      }
     }
   }
 
@@ -592,8 +692,8 @@ export class GameRenderer {
       anchor.z + Math.cos(orbitAngle) * 18,
     );
     this.camera.lookAt(anchor.x, anchor.y + 1.2, anchor.z);
-    if (Math.abs(this.currentFov - 54) > 0.2) {
-      this.currentFov += (54 - this.currentFov) * Math.min(1, dt * 5);
+    if (Math.abs(this.currentFov - 54) > 0.15) {
+      this.currentFov += (54 - this.currentFov) * (1 - Math.exp(-5 * dt));
       this.camera.fov = this.currentFov;
       this.camera.updateProjectionMatrix();
     }

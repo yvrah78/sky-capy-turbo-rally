@@ -249,14 +249,14 @@ export function createHoverKart(pilot: PilotId): KartVisual {
     body.add(fin);
 
     // Wingtip nav light bulb + soft additive glow sprite
-    const navMat = side < 0 ? navLeftMat : navRightMat;
+    const navMat = side < 0 ? navRightMat : navLeftMat;
     const navBulb = new THREE.Mesh(new THREE.SphereGeometry(0.13, 8, 6), navMat);
     navBulb.position.set(side * 2.62, 1.2, -0.42);
     body.add(navBulb);
     const navGlow = new THREE.Sprite(
       new THREE.SpriteMaterial({
         map: getSoftDiscTexture(),
-        color: side < 0 ? 0xff5a7a : 0x5dffb0,
+        color: side < 0 ? 0x5dffb0 : 0xff5a7a,
         transparent: true,
         opacity: 0.75,
         blending: THREE.AdditiveBlending,
@@ -392,11 +392,11 @@ export function createHoverKart(pilot: PilotId): KartVisual {
 
   // Wingtip contrail anchors & muzzle flashes
   const leftWingTip = new THREE.Object3D();
-  leftWingTip.position.set(-2.55, 0.85, -0.82);
+  leftWingTip.position.set(2.55, 0.85, -0.82);
   body.add(leftWingTip);
 
   const rightWingTip = new THREE.Object3D();
-  rightWingTip.position.set(2.55, 0.85, -0.82);
+  rightWingTip.position.set(-2.55, 0.85, -0.82);
   body.add(rightWingTip);
 
   const muzzleMat = new THREE.MeshBasicMaterial({

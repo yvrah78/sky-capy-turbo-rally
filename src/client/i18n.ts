@@ -74,6 +74,10 @@ export interface Strings {
   youTag: string;
   rollCooling: string;
   controlsTouch: string;
+  rollReadyTouch: string;
+  incomingAlertTouch: string;
+  noItemShort: string;
+  itemTapHint: string;
 }
 
 export const I18N: Record<Lang, Strings> = {
@@ -153,6 +157,10 @@ export const I18N: Record<Lang, Strings> = {
     youTag: 'YOU',
     rollCooling: 'ROLL',
     controlsTouch: 'Joystick Steer • FIRE Shoot • DRIFT Hold • ROLL Dodge • ITEM Use',
+    rollReadyTouch: 'ROLL READY',
+    incomingAlertTouch: 'INCOMING! TAP ROLL!',
+    noItemShort: 'CRATE ?',
+    itemTapHint: 'TAP',
   },
   es: {
     subtitle: 'TURBO RALLY • ARCHIPIÉLAGO CELESTE',
@@ -230,6 +238,10 @@ export const I18N: Record<Lang, Strings> = {
     youTag: 'TÚ',
     rollCooling: 'GIRO',
     controlsTouch: 'Joystick Dirigir • DISPARO Tirar • DERRAPE Mantener • GIRO Esquivar • OBJETO Usar',
+    rollReadyTouch: 'GIRO LISTO',
+    incomingAlertTouch: '¡COCO! ¡TOCA GIRO!',
+    noItemShort: 'CAJA ?',
+    itemTapHint: 'TOCA',
   },
 };
 

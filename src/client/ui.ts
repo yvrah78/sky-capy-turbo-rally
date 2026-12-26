@@ -114,6 +114,8 @@ export class GameUI {
   private hudLangBtn!: HTMLButtonElement;
   private hudShieldsRow!: HTMLElement;
   private hudBoostFill!: HTMLElement;
+  private hudBoostLabel!: HTMLElement;
+  private hudSpeedVal!: HTMLElement;
   private hudRollTag!: HTMLElement;
   private hudItemBox!: HTMLElement;
   private hudItemIcon!: HTMLElement;
@@ -358,7 +360,9 @@ export class GameUI {
 
     // Incoming lock-on alert
     if (local.incomingLock) {
-      this.hudIncoming.textContent = this.t.incomingAlert;
+      this.hudIncoming.textContent = this.isTouchDevice()
+        ? this.t.incomingAlertTouch
+        : this.t.incomingAlert;
       this.hudIncoming.classList.remove('hidden');
     } else {
       this.hudIncoming.classList.add('hidden');
@@ -373,7 +377,10 @@ export class GameUI {
       }
     }
 
-    // Boost / Overdrive bar
+    // Speed readout (arcade km/h feel) + Boost / Overdrive bar
+    const kmh = Math.max(0, Math.round(local.speed * 2.4));
+    this.hudSpeedVal.textContent = `${kmh}`;
+    this.hudBoostLabel.textContent = `⚡ ${this.t.overdrive}`;
     const boostPct = Math.max(0, Math.min(100, local.boostEnergy));
     this.hudBoostFill.style.width = `${boostPct}%`;
     const boosting = local.pepperTimer > 0 || local.boostTimer > 0;
@@ -391,9 +398,11 @@ export class GameUI {
     ds.scBoost = boosting ? '1' : '0';
     ds.scRace = snapshot.phase === 'racing' ? '1' : '0';
 
+    const isTouch = this.isTouchDevice();
+
     // Barrel Roll ready indicator
     if (local.rollCooldown <= 0) {
-      this.hudRollTag.textContent = this.t.rollReady;
+      this.hudRollTag.textContent = isTouch ? this.t.rollReadyTouch : this.t.rollReady;
       this.hudRollTag.classList.add('ready');
     } else {
       this.hudRollTag.textContent = `${this.t.rollCooling} ${local.rollCooldown.toFixed(1)}s`;
@@ -415,14 +424,16 @@ export class GameUI {
       this.hudItemBox.style.borderColor = col;
       this.hudItemIcon.textContent = ITEM_SYMBOLS[local.item];
       this.hudItemIcon.style.background = col;
-      this.hudItemName.textContent = `${this.t.items[local.item]} [F]`;
+      this.hudItemName.textContent = isTouch
+        ? `${this.t.items[local.item]} (${this.t.itemTapHint})`
+        : `${this.t.items[local.item]} [F]`;
     } else {
       this.hudItemBox.classList.remove('rolling');
       this.hudItemBox.classList.add('empty');
-      this.hudItemBox.style.borderColor = 'rgba(255,255,255,0.28)';
+      this.hudItemBox.style.borderColor = 'rgba(255,255,255,0.45)';
       this.hudItemIcon.textContent = '?';
       this.hudItemIcon.style.background = 'rgba(255,255,255,0.14)';
-      this.hudItemName.textContent = this.t.noItem;
+      this.hudItemName.textContent = isTouch ? this.t.noItemShort : this.t.noItem;
     }
 
     // Crisp Loop Minimap
@@ -435,6 +446,7 @@ export class GameUI {
     document.documentElement.lang = this.lang;
     for (const t of this.touchLabels) t.node.textContent = this.t[t.key];
     this.hudControlsHint.textContent = this.controlsHintText();
+    this.hudBoostLabel.textContent = `⚡ ${this.t.overdrive}`;
     this.hudLeaveBtn.textContent = this.t.leaveRoom;
     if (this.lastRank !== null) this.hudPosVal.textContent = formatOrdinal(this.lastRank, this.lang);
     this.syncUtilityLabels();
@@ -458,10 +470,12 @@ export class GameUI {
     this.hudLangBtn.textContent = this.lang === 'en' ? 'EN / ES' : 'ES / EN';
   }
 
+  private isTouchDevice(): boolean {
+    return typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches;
+  }
+
   private controlsHintText(): string {
-    const coarse =
-      typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches;
-    return coarse ? this.t.controlsTouch : this.t.controlsShort;
+    return this.isTouchDevice() ? this.t.controlsTouch : this.t.controlsShort;
   }
 
   /** Room codes are restricted to A-Z0-9 before they ever reach a URL. */
@@ -888,8 +902,20 @@ export class GameUI {
     this.hudLeaveBtn = hudLeaveBtn;
     hudLeaveBtn.addEventListener('click', () => this.actions.onLeaveRoom());
 
+    const topRightCol = el('div', 'hud-top-right-col');
     topRight.append(this.hudRoomBadge, this.hudLangBtn, this.hudMuteBtn, hudLeaveBtn);
-    topRow.append(topLeft, topRight);
+
+    // Top-right corner: Crisp Minimap tucked safely below utility buttons (keeps bottom sightline clean!)
+    const mapWrap = el('div', 'hud-card minimap-card');
+    this.minimapCanvas = document.createElement('canvas');
+    this.minimapCanvas.width = 148;
+    this.minimapCanvas.height = 148;
+    this.minimapCanvas.className = 'minimap-canvas';
+    this.minimapCtx = this.minimapCanvas.getContext('2d')!;
+    mapWrap.appendChild(this.minimapCanvas);
+
+    topRightCol.append(topRight, mapWrap);
+    topRow.append(topLeft, topRightCol);
 
     // Center overlays (Countdown, Incoming Coconut Alert, Event Toast)
     const centerOverlay = el('div', 'hud-center-overlay');
@@ -899,46 +925,52 @@ export class GameUI {
     this.hudDriftPill = el('div', 'hud-drift-pill hidden', '');
     centerOverlay.append(this.hudIncoming, this.hudCountdown, this.hudEventToast, this.hudDriftPill);
 
-    // Bottom Row
+    // Bottom Row: slim low-profile status dock tucked right along the bottom edge
     const bottomRow = el('div', 'hud-bottom');
 
-    // Bottom-left: Crisp Minimap
-    const mapWrap = el('div', 'hud-card minimap-card');
-    this.minimapCanvas = document.createElement('canvas');
-    this.minimapCanvas.width = 148;
-    this.minimapCanvas.height = 148;
-    this.minimapCanvas.className = 'minimap-canvas';
-    this.minimapCtx = this.minimapCanvas.getContext('2d')!;
-    mapWrap.appendChild(this.minimapCanvas);
-
-    // Bottom-center: Shields + Overdrive Bar + Roll status
     const centerHud = el('div', 'hud-card meter-card');
     const meterTop = el('div', 'meter-top-row');
+
+    const shieldGroup = el('div', 'shield-group');
+    shieldGroup.appendChild(el('span', 'shield-ico', '🛡'));
     this.hudShieldsRow = el('div', 'shields-row');
     for (let i = 0; i < MAX_SHIELDS; i++) {
       this.hudShieldsRow.appendChild(el('span', 'shield-pip active'));
     }
-    this.hudRollTag = el('span', 'roll-tag ready', this.t.rollReady);
-    meterTop.append(this.hudShieldsRow, this.hudRollTag);
+    shieldGroup.appendChild(this.hudShieldsRow);
 
+    const speedBox = el('div', 'speed-chip');
+    this.hudSpeedVal = el('span', 'speed-val', '0');
+    speedBox.append(this.hudSpeedVal, el('span', 'speed-unit', 'km/h'));
+
+    this.hudRollTag = el(
+      'span',
+      'roll-tag ready',
+      this.isTouchDevice() ? this.t.rollReadyTouch : this.t.rollReady,
+    );
+    meterTop.append(shieldGroup, speedBox, this.hudRollTag);
+
+    const boostRow = el('div', 'boost-row');
+    this.hudBoostLabel = el('span', 'boost-lbl', `⚡ ${this.t.overdrive}`);
     const barOuter = el('div', 'boost-bar-outer');
     this.boostOuter = barOuter;
     this.hudBoostFill = el('div', 'boost-bar-fill');
     barOuter.appendChild(this.hudBoostFill);
+    boostRow.append(this.hudBoostLabel, barOuter);
 
     this.hudControlsHint = el('div', 'hud-controls-micro', this.controlsHintText());
     const controlsHint = this.hudControlsHint;
-    centerHud.append(meterTop, barOuter, controlsHint);
+    centerHud.append(meterTop, boostRow, controlsHint);
 
-    // Bottom-right: Active Item Badge
-    this.hudItemBox = el('div', 'hud-card item-card');
+    // Compact Active Item Badge right beside the status dock
+    this.hudItemBox = el('div', 'hud-card item-card empty');
     this.hudItemBox.dataset.testid = 'hud-item';
     this.hudItemIcon = el('div', 'item-icon', '?');
-    this.hudItemName = el('div', 'item-name', this.t.noItem);
+    this.hudItemName = el('div', 'item-name', this.isTouchDevice() ? this.t.noItemShort : this.t.noItem);
     this.hudItemBox.append(this.hudItemIcon, this.hudItemName);
     this.hudItemBox.addEventListener('click', () => this.actions.onTouchItem());
 
-    bottomRow.append(mapWrap, centerHud, this.hudItemBox);
+    bottomRow.append(centerHud, this.hudItemBox);
 
     // Mobile Touch Controls Layer (shown on touch / narrow screens via CSS)
     const touchLayer = this.buildTouchControls();
@@ -949,10 +981,101 @@ export class GameUI {
   private buildTouchControls(): HTMLElement {
     const wrap = el('div', 'touch-controls');
 
+    const makeSvgIcon = (kind: 'fire' | 'drift' | 'roll' | 'item'): SVGSVGElement => {
+      const ns = 'http://www.w3.org/2000/svg';
+      const svg = document.createElementNS(ns, 'svg');
+      svg.setAttribute('viewBox', '0 0 24 24');
+      svg.setAttribute('aria-hidden', 'true');
+      svg.setAttribute('class', 'touch-svg');
+      const add = (tag: string, attrs: Record<string, string>) => {
+        const node = document.createElementNS(ns, tag);
+        for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
+        svg.appendChild(node);
+      };
+      if (kind === 'fire') {
+        // Bold plasma dart / blaster bolt
+        add('path', {
+          d: 'M13 2L4.5 13.2h5.2L8.8 22l10.7-12.2h-5.6L13 2z',
+          fill: 'currentColor',
+          stroke: 'rgba(255,255,255,0.6)',
+          'stroke-width': '0.8',
+          'stroke-linejoin': 'round',
+        });
+      } else if (kind === 'drift') {
+        // Twin swept drift arcs / tire tracks
+        add('path', {
+          d: 'M5 17.5c2.2-5 6.8-8.2 13-9.5M8.5 19.5c2-4 5.6-6.6 10.5-7.6',
+          fill: 'none',
+          stroke: 'currentColor',
+          'stroke-width': '2.5',
+          'stroke-linecap': 'round',
+        });
+        add('circle', { cx: '18.2', cy: '8', r: '1.7', fill: 'currentColor' });
+      } else if (kind === 'roll') {
+        // Crisp curved barrel-roll spin arrow
+        add('path', {
+          d: 'M19 12a7 7 0 1 1-2.05-4.95',
+          fill: 'none',
+          stroke: 'currentColor',
+          'stroke-width': '2.5',
+          'stroke-linecap': 'round',
+        });
+        add('path', {
+          d: 'M14.2 3.8l3.5 3.6-4.7 1.1',
+          fill: 'none',
+          stroke: 'currentColor',
+          'stroke-width': '2.4',
+          'stroke-linecap': 'round',
+          'stroke-linejoin': 'round',
+        });
+      } else {
+        // Sparkling mystery star item icon
+        add('path', {
+          d: 'M12 2.8l2.6 5.6 6.1.7-4.5 4.2 1.2 6-5.4-3-5.4 3 1.2-6-4.5-4.2 6.1-.7L12 2.8z',
+          fill: 'currentColor',
+          stroke: 'rgba(255,255,255,0.55)',
+          'stroke-width': '0.8',
+          'stroke-linejoin': 'round',
+        });
+      }
+      return svg;
+    };
+
+    const makeStickSvg = (): SVGSVGElement => {
+      const ns = 'http://www.w3.org/2000/svg';
+      const svg = document.createElementNS(ns, 'svg');
+      svg.setAttribute('viewBox', '0 0 100 100');
+      svg.setAttribute('aria-hidden', 'true');
+      svg.setAttribute('class', 'touch-stick-guide');
+      const add = (tag: string, attrs: Record<string, string>) => {
+        const node = document.createElementNS(ns, tag);
+        for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
+        svg.appendChild(node);
+      };
+      // Recessed guide ring + subtle axes
+      add('circle', {
+        cx: '50', cy: '50', r: '36',
+        fill: 'none', stroke: 'rgba(255,255,255,0.42)',
+        'stroke-width': '1.1', 'stroke-dasharray': '4 5',
+      });
+      add('circle', {
+        cx: '50', cy: '50', r: '22',
+        fill: 'none', stroke: 'rgba(255,255,255,0.22)',
+        'stroke-width': '0.9',
+      });
+      // Four crisp directional chevrons (Up / Down / Left / Right)
+      add('path', { d: 'M50 8l4.5 6.5h-9z', fill: 'rgba(255,255,255,0.85)' });
+      add('path', { d: 'M50 92l4.5-6.5h-9z', fill: 'rgba(255,255,255,0.85)' });
+      add('path', { d: 'M8 50l6.5-4.5v9z', fill: 'rgba(255,255,255,0.85)' });
+      add('path', { d: 'M92 50l-6.5-4.5v9z', fill: 'rgba(255,255,255,0.85)' });
+      return svg;
+    };
+
     // ---------------- Left virtual thumb joystick ----------------
     const stickBase = el('div', 'touch-stick-base');
     const stickKnob = el('div', 'touch-stick-knob');
-    stickBase.appendChild(stickKnob);
+    stickKnob.appendChild(el('span', 'touch-stick-pip'));
+    stickBase.append(makeStickSvg(), stickKnob);
     stickBase.setAttribute('aria-label', 'Joystick');
 
     let stickPointerId: number | null = null;
@@ -971,13 +1094,17 @@ export class GameUI {
         dy = (dy / dist) * maxRadius;
       }
       stickKnob.style.transform = `translate(${dx}px, ${dy}px)`;
-      // Small dead-zone keeps the kart straight when the thumb rests near center
-      let sx = dx / maxRadius;
-      let sy = -dy / maxRadius;
-      if (Math.hypot(sx, sy) < 0.08) {
-        sx = 0;
-        sy = 0;
-      }
+      // Progressive steering curve + wider vertical deadzone so steering left/right
+      // never accidentally climbs/dives and fine mid-range turns feel silky smooth.
+      const rawX = dx / maxRadius;
+      const rawY = -dy / maxRadius;
+      const absX = Math.abs(rawX);
+      const absY = Math.abs(rawY);
+      const xDead = 0.07;
+      const yDead = 0.22;
+      const sx =
+        absX < xDead ? 0 : Math.sign(rawX) * Math.pow((absX - xDead) / (1 - xDead), 1.3);
+      const sy = absY < yDead ? 0 : Math.sign(rawY) * ((absY - yDead) / (1 - yDead));
       this.actions.onTouchStick(sx, sy);
     };
 
@@ -1034,13 +1161,14 @@ export class GameUI {
      */
     const makeHoldBtn = (
       key: 'btnDrift' | 'btnFire',
-      icon: string,
+      icon: 'drift' | 'fire',
       cls: string,
       onChange: (active: boolean) => void,
     ) => {
       const b = el('button', `touch-btn ${cls}`);
       b.type = 'button';
-      const ico = el('span', 'touch-ico', icon);
+      const ico = el('span', 'touch-ico');
+      ico.appendChild(makeSvgIcon(icon));
       const lbl = el('span', 'touch-lbl', this.t[key]);
       b.append(ico, lbl);
       b.setAttribute('aria-label', this.t[key]);
@@ -1078,13 +1206,14 @@ export class GameUI {
 
     const makeTapBtn = (
       key: 'btnRoll' | 'btnItem',
-      icon: string,
+      icon: 'roll' | 'item',
       cls: string,
       onTap: () => void,
     ) => {
       const b = el('button', `touch-btn ${cls}`);
       b.type = 'button';
-      const ico = el('span', 'touch-ico', icon);
+      const ico = el('span', 'touch-ico');
+      ico.appendChild(makeSvgIcon(icon));
       const lbl = el('span', 'touch-lbl', this.t[key]);
       b.append(ico, lbl);
       b.setAttribute('aria-label', this.t[key]);
@@ -1110,10 +1239,10 @@ export class GameUI {
     };
 
     rightBtns.append(
-      makeTapBtn('btnRoll', '↻', 'touch-roll', () => this.actions.onTouchRoll()),
-      makeTapBtn('btnItem', '★', 'touch-item', () => this.actions.onTouchItem()),
-      makeHoldBtn('btnDrift', '≈', 'touch-drift', (a) => this.actions.onTouchDrift(a)),
-      makeHoldBtn('btnFire', '➤', 'touch-fire', (a) => this.actions.onTouchFire(a)),
+      makeTapBtn('btnRoll', 'roll', 'touch-roll', () => this.actions.onTouchRoll()),
+      makeTapBtn('btnItem', 'item', 'touch-item', () => this.actions.onTouchItem()),
+      makeHoldBtn('btnDrift', 'drift', 'touch-drift', (a) => this.actions.onTouchDrift(a)),
+      makeHoldBtn('btnFire', 'fire', 'touch-fire', (a) => this.actions.onTouchFire(a)),
     );
 
     // Safety: if the page loses focus, release held touch states

@@ -232,4 +232,56 @@ describe('WS-D gameplay balance', () => {
     expect(DEFAULT_TRACK.rings.some((r) => r.altitude >= 6.5)).toBe(true);
     expect(DEFAULT_TRACK.boostPads.length).toBeGreaterThanOrEqual(10);
   });
+
+  it('slides smoothly along outer wall during drift without harsh pinball rebound', () => {
+    const sim = new RaceSimulation(DEFAULT_TRACK, () => 0.5);
+    sim.startRace(solo);
+    advancePastCountdown(sim);
+    const p1 = sim.racers.find((r) => r.id === 'p1')!;
+    p1.lateral = 17.6;
+    p1.latVel = 18;
+    p1.driftDir = 1;
+    const inputs = new Map<string, PlayerInput>([['p1', { ...NEUTRAL_INPUT, steer: 1, drift: true }]]);
+    sim.step(TICK_DT, inputs);
+    expect(p1.lateral).toBeLessThanOrEqual(18);
+    expect(p1.latVel).toBeGreaterThanOrEqual(-2.5);
+  });
+
+  it('keeps tiny kart grazes smooth instead of snapping sideways at 3+ m/s', () => {
+    const sim = new RaceSimulation(DEFAULT_TRACK, () => 0.5);
+    sim.startRace([
+      { id: 'p1', name: 'A', pilot: 'capy', isHost: true, ready: true },
+      { id: 'p2', name: 'B', pilot: 'axol', isHost: false, ready: true },
+    ]);
+    advancePastCountdown(sim);
+    const a = sim.racers.find((r) => r.id === 'p1')!;
+    const b = sim.racers.find((r) => r.id === 'p2')!;
+    a.s = 250;
+    b.s = 250;
+    a.lateral = 0;
+    b.lateral = 3.05; // tiny graze inside BUMP_RADIUS
+    a.altitude = 3;
+    b.altitude = 3;
+    a.latVel = 0;
+    b.latVel = 0;
+    sim.step(TICK_DT, new Map([['p1', NEUTRAL_INPUT], ['p2', NEUTRAL_INPUT]]));
+    expect(Math.abs(a.latVel)).toBeLessThan(2.5);
+    expect(Math.abs(b.latVel)).toBeLessThan(2.5);
+  });
+
+  it('sweeps along [prevS, s] so high-speed Turbo Pepper never tunnels through rings', () => {
+    const sim = new RaceSimulation(DEFAULT_TRACK, () => 0.5);
+    sim.startRace(solo);
+    advancePastCountdown(sim);
+    const p1 = sim.racers.find((r) => r.id === 'p1')!;
+    const ring = DEFAULT_TRACK.rings[0]!;
+    // Position just behind ring at max pepper speed so a single tick jumps cleanly across ring.s
+    p1.s = DEFAULT_TRACK.wrapS(ring.s - 3.0);
+    p1.lateral = ring.lateral;
+    p1.altitude = ring.altitude;
+    p1.pepperTimer = 2.0;
+    p1.speed = 130;
+    const evs = sim.step(TICK_DT, new Map([['p1', NEUTRAL_INPUT]]));
+    expect(evs.some((e) => e.kind === 'ring' && e.racerId === 'p1')).toBe(true);
+  });
 });

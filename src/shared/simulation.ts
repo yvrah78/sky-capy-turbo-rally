@@ -501,26 +501,41 @@ export class RaceSimulation {
       r.speed = Math.max(targetSpeed, r.speed - accel * dt);
     }
 
-    // Lateral velocity & smooth drift bite
-    const driftBias = r.driftDir !== 0 ? r.driftDir * 7.5 : 0;
-    const desiredLatVel = steer * MAX_LATERAL_SPEED + driftBias;
-    r.latVel += (desiredLatVel - r.latVel) * Math.min(1, dt * 10);
+    // Lateral velocity & smooth, controllable drift bite
+    let driftBias = 0;
+    if (r.driftDir !== 0) {
+      // Attenuate drift slide smoothly near the outer soft wall so drifting never fights the guardrail
+      const towardWall = r.lateral * r.driftDir;
+      const wallFade =
+        towardWall > TRACK_SOFT_WALL - 3.5
+          ? Math.max(0, 1 - (towardWall - (TRACK_SOFT_WALL - 3.5)) / 3.5)
+          : 1;
+      // Full bite while carving into or holding the turn; gentler when neutral/counter-steering
+      const steerFactor = steer * r.driftDir > 0.15 ? 1.0 : steer * r.driftDir < -0.15 ? 0.55 : 0.45;
+      driftBias = r.driftDir * 6.5 * wallFade * steerFactor;
+    }
+    const desiredLatVel = Math.max(
+      -MAX_LATERAL_SPEED * 1.08,
+      Math.min(MAX_LATERAL_SPEED * 1.08, steer * MAX_LATERAL_SPEED + driftBias),
+    );
+    const latSmooth = 1 - Math.exp(-10.5 * dt);
+    r.latVel += (desiredLatVel - r.latVel) * latSmooth;
     r.lateral += r.latVel * dt;
 
-    // Soft elastic boundary guidance (never clips out of world or gets stuck!)
+    // Smooth elastic boundary guidance (glides along rail instead of harsh pinball bounce)
     if (r.lateral > TRACK_SOFT_WALL) {
       const pen = r.lateral - TRACK_SOFT_WALL;
-      r.latVel -= pen * 34 * dt;
+      r.latVel -= pen * 30 * dt;
       if (r.lateral > TRACK_HALF_WIDTH) {
         r.lateral = TRACK_HALF_WIDTH;
-        r.latVel = Math.min(r.latVel, -5);
+        r.latVel = Math.min(r.latVel, -Math.min(2.0, Math.abs(r.latVel) * 0.18));
       }
     } else if (r.lateral < -TRACK_SOFT_WALL) {
       const pen = -TRACK_SOFT_WALL - r.lateral;
-      r.latVel += pen * 34 * dt;
+      r.latVel += pen * 30 * dt;
       if (r.lateral < -TRACK_HALF_WIDTH) {
         r.lateral = -TRACK_HALF_WIDTH;
-        r.latVel = Math.max(r.latVel, 5);
+        r.latVel = Math.max(r.latVel, Math.min(2.0, Math.abs(r.latVel) * 0.18));
       }
     }
 
@@ -536,19 +551,22 @@ export class RaceSimulation {
         desiredAltVel = 0;
       }
     }
-    r.altVel += (desiredAltVel - r.altVel) * Math.min(1, dt * 9);
+    const altSmooth = 1 - Math.exp(-9.5 * dt);
+    r.altVel += (desiredAltVel - r.altVel) * altSmooth;
     r.altitude = Math.max(
       TRACK_MIN_ALTITUDE,
       Math.min(TRACK_MAX_ALTITUDE, r.altitude + r.altVel * dt),
     );
 
-    // Visual attitude angles for juicy kart animation
-    const targetBank = -steer * 0.52 - r.driftDir * 0.22;
-    r.bankAngle += (targetBank - r.bankAngle) * Math.min(1, dt * 11);
-    const targetHeading = steer * 0.24 + r.driftDir * 0.28;
-    r.headingOffset += (targetHeading - r.headingOffset) * Math.min(1, dt * 11);
-    const targetPitch = (r.altVel / MAX_ALTITUDE_SPEED) * 0.36;
-    r.pitchAngle += (targetPitch - r.pitchAngle) * Math.min(1, dt * 10);
+    // Frame-rate-independent visual attitude angles for juicy, fluid kart animation
+    const attSmooth = 1 - Math.exp(-11 * dt);
+    const pitchSmooth = 1 - Math.exp(-10 * dt);
+    const targetBank = steer * 0.5 + r.driftDir * 0.2;
+    r.bankAngle += (targetBank - r.bankAngle) * attSmooth;
+    const targetHeading = steer * 0.22 + r.driftDir * 0.26;
+    r.headingOffset += (targetHeading - r.headingOffset) * attSmooth;
+    const targetPitch = (r.altVel / MAX_ALTITUDE_SPEED) * 0.34;
+    r.pitchAngle += (targetPitch - r.pitchAngle) * pitchSmooth;
 
     // Advance forward along closed spline & track lap crossings
     const prevS = r.s;
@@ -570,13 +588,27 @@ export class RaceSimulation {
 
     r.totalProgress = r.lap === 0 ? r.s - L : (r.lap - 1) * L + r.s;
 
-    // Check track pickups & targets
+    // Check track pickups & targets (swept along [prevS, r.s] so Turbo Pepper never tunnels)
     if (!r.finished) {
-      this.checkTrackFeatures(r, events);
+      this.checkTrackFeatures(r, prevS, events);
     }
   }
 
-  private checkTrackFeatures(r: RacerState, events: GameEvent[]): void {
+  private sweptMinDistS(prevS: number, currS: number, targetS: number): number {
+    const segDs = this.track.signedDeltaS(prevS, currS);
+    if (Math.abs(segDs) < 0.01) {
+      return Math.abs(this.track.signedDeltaS(currS, targetS));
+    }
+    const rel = this.track.signedDeltaS(prevS, targetS);
+    if (segDs > 0) {
+      if (rel >= 0 && rel <= segDs) return 0;
+    } else if (rel <= 0 && rel >= segDs) {
+      return 0;
+    }
+    return Math.min(Math.abs(rel), Math.abs(this.track.signedDeltaS(currS, targetS)));
+  }
+
+  private checkTrackFeatures(r: RacerState, prevS: number, events: GameEvent[]): void {
     // 1. Golden Boost Rings
     let ringMap = this.ringCooldownByRacer.get(r.id);
     if (!ringMap) {
@@ -585,7 +617,7 @@ export class RaceSimulation {
     }
     for (const ring of this.track.rings) {
       if ((ringMap.get(ring.id) ?? 0) > 0) continue;
-      const ds = Math.abs(this.track.signedDeltaS(r.s, ring.s));
+      const ds = this.sweptMinDistS(prevS, r.s, ring.s);
       if (ds < 6.2) {
         const dLat = r.lateral - ring.lateral;
         const dAlt = r.altitude - ring.altitude;
@@ -619,7 +651,7 @@ export class RaceSimulation {
     if (r.altitude <= 4.0) {
       for (const pad of this.track.boostPads) {
         if ((padMap.get(pad.id) ?? 0) > 0) continue;
-        const ds = Math.abs(this.track.signedDeltaS(r.s, pad.s));
+        const ds = this.sweptMinDistS(prevS, r.s, pad.s);
         if (ds <= pad.length * 0.55 && Math.abs(r.lateral - pad.lateral) <= pad.width * 0.65) {
           padMap.set(pad.id, 2.2);
           r.boostTimer = Math.max(r.boostTimer, 1.05);
@@ -639,7 +671,7 @@ export class RaceSimulation {
     // 3. Mystery Item Crates
     for (const crate of this.track.crates) {
       if (this.crateCooldowns[crate.id]! > 0) continue;
-      const ds = Math.abs(this.track.signedDeltaS(r.s, crate.s));
+      const ds = this.sweptMinDistS(prevS, r.s, crate.s);
       if (ds < 5.0) {
         const dLat = r.lateral - crate.lateral;
         const dAlt = r.altitude - crate.altitude;
@@ -894,8 +926,9 @@ export class RaceSimulation {
             target.incomingLock = true;
           }
           const gain = p.homingGain ?? COCONUT_HOMING_GAIN;
-          p.lateral += (target.lateral - p.lateral) * Math.min(1, dt * gain);
-          p.altitude += (target.altitude - p.altitude) * Math.min(1, dt * gain);
+          const homeSmooth = 1 - Math.exp(-gain * dt);
+          p.lateral += (target.lateral - p.lateral) * homeSmooth;
+          p.altitude += (target.altitude - p.altitude) * homeSmooth;
         }
       } else {
         // Mild aim-assist on plasma bolts toward rival or piñata in tight forward cone
@@ -1121,8 +1154,8 @@ export class RaceSimulation {
         a.altitude -= ny * push * 2 * shareA;
         b.altitude += ny * push * 2 * (1 - shareA);
 
-        // Elastic velocity kick (bounded) for a bouncy feel
-        const kick = Math.min(9, 3 + overlap * 2.4);
+        // Proportional elastic velocity kick (soft on grazes, bouncy on solid hits)
+        const kick = Math.min(8.5, 0.8 + overlap * 3.2);
         a.latVel -= nx * kick * 2 * shareA;
         b.latVel += nx * kick * 2 * (1 - shareA);
         a.altVel -= ny * kick * 0.9 * 2 * shareA;

@@ -162,3 +162,31 @@ export const BOT_ROSTER: readonly {
   { name: 'Samba', pilot: 'tuco', personality: 'ace', pace: 1.02 },
   { name: 'Pochi', pilot: 'shiba', personality: 'rookie', pace: 0.97 },
 ];
+
+// ---------------------------------------------------------------------------
+// v22 catch-up & start clarity
+// ---------------------------------------------------------------------------
+/** Seconds after GO during which karts pass through each other (start-collision grace). */
+export const START_GHOST_SEC = 4;
+/** Grid row spacing (m) and column offset (m) for a cleaner staggered start. */
+export const START_GRID_ROW_GAP = 9;
+export const START_GRID_COL_OFFSET = 5.6;
+
+export const RUBBERBAND_TRAIL_GAP_START = 70;
+export const RUBBERBAND_TRAIL_MAX_BONUS = 8;
+export const RUBBERBAND_LEAD_GAP_START = 120;
+export const RUBBERBAND_LEAD_MAX_PENALTY = 4;
+
+export const SLIPSTREAM_MIN_GAP = 5;
+export const SLIPSTREAM_MAX_GAP = 30;
+export const SLIPSTREAM_LATERAL = 4.5;
+export const SLIPSTREAM_SPEED_BONUS = 6;
+export const SLIPSTREAM_TRAIL_BONUS = 4;
+
+export const RECOVERY_SLOW_SPEED = 30;
+export const RECOVERY_SLOW_TIME_SEC = 1.6;
+export const RECOVERY_WALL_TIME_SEC = 2.2;
+export const RECOVERY_BOOST_SEC = 1.1;
+
+export const HAZARD_SPEED_FACTOR = 0.7;
+export const HAZARD_HIT_COOLDOWN_SEC = 1.8;

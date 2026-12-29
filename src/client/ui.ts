@@ -1,5 +1,6 @@
 import { MAX_DISPLAY_NAME_LENGTH, MAX_SHIELDS, PILOT_IDS, PILOTS, TOTAL_LAPS } from '../shared/constants.js';
 import { DEFAULT_TRACK, SkyTrack } from '../shared/track.js';
+import { DEFAULT_WORLD_ID, WORLDS, WORLD_IDS, getWorldTrack, type WorldId } from '../shared/worlds.js';
 import type {
   ItemId,
   PilotId,
@@ -20,10 +21,24 @@ import {
 import { hapticTap } from './controls.js';
 import type { ConnectionStatus } from './network.js';
 
+export interface RivalMarkerView {
+  id: string;
+  name: string;
+  pilot: PilotId;
+  rank: number;
+  x: number;
+  y: number;
+  angle: number;
+  offscreen: boolean;
+  gapM: number;
+  distM: number;
+}
+
 export interface UIActions {
   onSelectPilot(pilot: PilotId): void;
-  onQuickPlay(name: string, pilot: PilotId): void;
-  onCreateRoom(name: string, pilot: PilotId): void;
+  onQuickPlay(name: string, pilot: PilotId, worldId: WorldId): void;
+  onCreateRoom(name: string, pilot: PilotId, worldId: WorldId): void;
+  onSelectWorld(worldId: WorldId): void;
   onJoinRoom(code: string, name: string, pilot: PilotId): void;
   onToggleReady(ready: boolean): void;
   onStartRace(): void;
@@ -65,7 +80,9 @@ const ITEM_COLORS: Record<ItemId, string> = {
 export class GameUI {
   private readonly root: HTMLElement;
   private readonly actions: UIActions;
-  private readonly track: SkyTrack;
+  private track: SkyTrack;
+  private selectedWorld: WorldId = GameUI.loadWorld();
+  private activeWorld: WorldId = DEFAULT_WORLD_ID;
 
   private lang: Lang = detectInitialLang();
   private muted = readPref(PREF_KEYS.muted) === '1';
@@ -122,6 +139,10 @@ export class GameUI {
   private hudItemName!: HTMLElement;
   private minimapCanvas!: HTMLCanvasElement;
   private minimapCtx!: CanvasRenderingContext2D;
+  private hudGapCard!: HTMLElement;
+  private rivalLayer!: HTMLElement;
+  private rivalMarkers = new Map<string, HTMLElement>();
+  private worldChangeListener: ((id: WorldId) => void) | null = null;
 
   // Lobby utility controls
   private lobbyMuteBtn!: HTMLButtonElement;
@@ -177,6 +198,12 @@ export class GameUI {
     // Active Race HUD layer
     this.hudLayer = el('div', 'hud-layer hidden');
     this.buildHudDom();
+    this.rivalLayer = el('div', 'rival-layer hidden');
+    this.rivalLayer.dataset.testid = 'rival-layer';
+    this.hudLayer.appendChild(this.rivalLayer);
+    this.hudGapCard = el('div', 'hud-card gap-card hidden');
+    this.hudGapCard.dataset.testid = 'gap-card';
+    this.hudLayer.appendChild(this.hudGapCard);
     this.root.appendChild(this.hudLayer);
 
     // Podium layer
@@ -654,6 +681,8 @@ export class GameUI {
     pilotSection.appendChild(grid);
     this.lobbyCard.appendChild(pilotSection);
 
+    this.lobbyCard.appendChild(this.buildWorldPicker(true));
+
     // Primary Actions
     const actionsWrap = el('div', 'lobby-actions');
 
@@ -661,14 +690,14 @@ export class GameUI {
     quickBtn.type = 'button';
     quickBtn.dataset.testid = 'quick-play-btn';
     quickBtn.addEventListener('click', () => {
-      this.actions.onQuickPlay(this.callsign, this.selectedPilot);
+      this.actions.onQuickPlay(this.callsign, this.selectedPilot, this.selectedWorld);
     });
 
     const createBtn = el('button', 'btn btn-secondary', this.t.createRoom);
     createBtn.type = 'button';
     createBtn.dataset.testid = 'create-room-btn';
     createBtn.addEventListener('click', () => {
-      this.actions.onCreateRoom(this.callsign, this.selectedPilot);
+      this.actions.onCreateRoom(this.callsign, this.selectedPilot, this.selectedWorld);
     });
 
     // Join by Code row
@@ -816,6 +845,7 @@ export class GameUI {
     rosterWrap.appendChild(list);
     rosterWrap.appendChild(el('div', 'bots-note', this.t.botsFillHint));
     this.lobbyCard.appendChild(rosterWrap);
+    this.lobbyCard.appendChild(this.buildWorldPicker(isHost));
 
     // Waiting Room action buttons
     const btnStack = el('div', 'lobby-actions');
@@ -1333,6 +1363,153 @@ export class GameUI {
       ctx.strokeStyle = isMe ? def.primaryColor : 'rgba(58, 36, 22, 0.55)';
       ctx.stroke();
     }
+  }
+
+  private static loadWorld(): WorldId {
+    try {
+      const v = window.localStorage.getItem('skyCapyWorld');
+      return (WORLD_IDS as readonly string[]).includes(v ?? '') ? (v as WorldId) : DEFAULT_WORLD_ID;
+    } catch {
+      return DEFAULT_WORLD_ID;
+    }
+  }
+
+  getSelectedWorld(): WorldId {
+    return this.selectedWorld;
+  }
+
+  onWorldPreview(fn: (id: WorldId) => void): void {
+    this.worldChangeListener = fn;
+  }
+
+  /** Switch minimap + labels to the world the server says the room is using. */
+  setActiveWorld(id: WorldId): void {
+    if (id === this.activeWorld) return;
+    this.activeWorld = id;
+    this.track = getWorldTrack(id);
+  }
+
+  private buildWorldPicker(canChoose: boolean): HTMLElement {
+    const es = this.lang === 'es';
+    const wrap = el('div', 'field-group world-picker');
+    const current = this.currentRoom?.worldId ?? this.selectedWorld;
+    const label = el(
+      'div',
+      'field-label',
+      canChoose ? (es ? 'Elige el mundo' : 'Choose world') : (es ? 'Mundo (elige el anfitrión)' : 'World (host picks)'),
+    );
+    wrap.appendChild(label);
+    const grid = el('div', 'world-grid');
+    grid.dataset.testid = 'world-picker';
+    for (const id of WORLD_IDS) {
+      const def = WORLDS[id];
+      const btn = el('button', 'world-card' + (current === id ? ' selected' : ''));
+      btn.type = 'button';
+      btn.dataset.testid = 'world-' + id;
+      btn.dataset.world = id;
+      btn.disabled = !canChoose;
+      btn.setAttribute('aria-pressed', current === id ? 'true' : 'false');
+      const sw = el('span', 'world-swatch');
+      sw.style.background = 'linear-gradient(135deg, ' + def.swatch[0] + ', ' + def.swatch[1] + ' 55%, ' + def.swatch[2] + ')';
+      const nm = el('span', 'world-name', es ? def.nameEs : def.nameEn);
+      btn.append(sw, nm);
+      btn.title = es ? def.tagEs : def.tagEn;
+      if (canChoose) {
+        btn.addEventListener('click', () => {
+          hapticTap(8);
+          this.selectedWorld = id;
+          try {
+            window.localStorage.setItem('skyCapyWorld', id);
+          } catch {
+            // ignore
+          }
+          if (this.currentRoom && this.currentRoom.phase === 'lobby') {
+            this.actions.onSelectWorld(id);
+          } else {
+            this.worldChangeListener?.(id);
+            this.renderLobby();
+          }
+        });
+      }
+      grid.appendChild(btn);
+    }
+    wrap.appendChild(grid);
+    const tag = WORLDS[current];
+    wrap.appendChild(el('div', 'world-tag', es ? tag.tagEs : tag.tagEn));
+    return wrap;
+  }
+
+  /** v22: off-screen rival arrows / nameplates + ahead/behind gap indicator. */
+  updateRivalMarkers(
+    markers: readonly RivalMarkerView[],
+    snapshot: RaceSnapshotPayload,
+    localId: string | null,
+  ): void {
+    const es = this.lang === 'es';
+    const racing = snapshot.phase === 'racing' || snapshot.phase === 'countdown';
+    this.rivalLayer.classList.toggle('hidden', !racing);
+    const seen = new Set<string>();
+    for (const m of markers) {
+      seen.add(m.id);
+      let node = this.rivalMarkers.get(m.id);
+      if (!node) {
+        node = el('div', 'rival-marker');
+        node.dataset.testid = 'rival-marker';
+        const arrow = el('span', 'rival-arrow', '➤');
+        const tag = el('span', 'rival-tag');
+        node.append(arrow, tag);
+        this.rivalLayer.appendChild(node);
+        this.rivalMarkers.set(m.id, node);
+      }
+      const def = PILOTS[m.pilot];
+      node.style.setProperty('--rival-color', def.primaryColor);
+      node.classList.toggle('offscreen', m.offscreen);
+      node.classList.toggle('ahead', m.gapM >= 0);
+      // On-screen rivals only get a small nameplate when reasonably near; off-screen get edge arrows.
+      const show = m.offscreen ? Math.abs(m.gapM) < 420 : m.distM < 70;
+      node.style.display = show ? '' : 'none';
+      node.style.transform = 'translate(' + Math.round(m.x) + 'px, ' + Math.round(m.y) + 'px) translate(-50%, -50%)';
+      const arrow = node.firstElementChild as HTMLElement;
+      arrow.style.transform = 'rotate(' + m.angle.toFixed(2) + 'rad)';
+      arrow.style.display = m.offscreen ? '' : 'none';
+      const tag = node.lastElementChild as HTMLElement;
+      const gap = Math.round(Math.abs(m.gapM));
+      tag.textContent = m.rank + ' · ' + m.name + ' · ' + (m.gapM >= 0 ? '+' : '−') + gap + 'm';
+    }
+    for (const [id, node] of this.rivalMarkers) {
+      if (!seen.has(id)) {
+        node.remove();
+        this.rivalMarkers.delete(id);
+      }
+    }
+
+    // Gap indicator: nearest rival ahead and behind by race progress
+    const local = snapshot.racers.find((r) => r.id === localId);
+    if (!local || !racing) {
+      this.hudGapCard.classList.add('hidden');
+      return;
+    }
+    const L = this.track.length;
+    const prog = (r: SnapshotRacer) => (r.lap === 0 ? r.s - L : (r.lap - 1) * L + r.s);
+    let ahead: { r: SnapshotRacer; gap: number } | null = null;
+    let behind: { r: SnapshotRacer; gap: number } | null = null;
+    for (const r of snapshot.racers) {
+      if (r.id === local.id) continue;
+      const gap = prog(r) - prog(local);
+      if (gap >= 0) {
+        if (!ahead || gap < ahead.gap) ahead = { r, gap };
+      } else if (!behind || gap > behind.gap) {
+        behind = { r, gap };
+      }
+    }
+    const fmt = (x: { r: SnapshotRacer; gap: number } | null, arrow: string) =>
+      x ? arrow + ' ' + x.r.name.replace(' [AI]', '') + ' ' + Math.round(Math.abs(x.gap)) + 'm' : arrow + ' —';
+    const lines = [fmt(ahead, '▲'), fmt(behind, '▼')];
+    if (local.drafting) lines.push(es ? '≈ REBUFO' : '≈ SLIPSTREAM');
+    if (snapshot.startGrace) lines.push(es ? '👻 SALIDA LIMPIA' : '👻 CLEAN START');
+    this.hudGapCard.textContent = lines.join('\n');
+    this.hudGapCard.classList.toggle('drafting', local.drafting === true);
+    this.hudGapCard.classList.remove('hidden');
   }
 
   private renderPodium(): void {

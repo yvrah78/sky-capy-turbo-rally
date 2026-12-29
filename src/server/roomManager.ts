@@ -10,6 +10,7 @@ import {
 } from '../shared/constants.js';
 import { parseClientMessage } from '../shared/protocol.js';
 import { NEUTRAL_INPUT, RaceSimulation } from '../shared/simulation.js';
+import { DEFAULT_WORLD_ID, getWorldTrack, type WorldId } from '../shared/worlds.js';
 import type {
   ClientMessage,
   PilotId,
@@ -29,6 +30,8 @@ interface ConnectedClient {
   ready: boolean;
   input: PlayerInput;
   limiter: TokenBucketRateLimiter;
+  /** Dedicated limit: every world change makes all clients rebuild their 3D scene. */
+  worldLimiter: TokenBucketRateLimiter;
 }
 
 interface GameRoom {
@@ -36,6 +39,7 @@ interface GameRoom {
   hostId: string;
   clients: Map<string, ConnectedClient>;
   sim: RaceSimulation;
+  worldId: WorldId;
   tickTimer: NodeJS.Timeout | null;
   lastActiveMs: number;
 }
@@ -196,6 +200,7 @@ export class RoomManager {
         refillPerSec: this.rateLimitRefillPerSec,
         maxViolations: 10,
       }),
+      worldLimiter: new TokenBucketRateLimiter({ capacity: 5, refillPerSec: 1, maxViolations: 10 }),
     };
     this.clients.set(id, client);
     this.send(ws, { type: 'welcome', playerId: id });
@@ -266,7 +271,8 @@ export class RoomManager {
           code,
           hostId: client.id,
           clients: new Map([[client.id, client]]),
-          sim: new RaceSimulation(),
+          sim: new RaceSimulation(getWorldTrack(msg.worldId ?? DEFAULT_WORLD_ID), Math.random, msg.worldId ?? DEFAULT_WORLD_ID),
+          worldId: msg.worldId ?? DEFAULT_WORLD_ID,
           tickTimer: null,
           lastActiveMs: Date.now(),
         };
@@ -337,6 +343,37 @@ export class RoomManager {
         return;
       }
 
+      case 'set_world': {
+        const room = client.roomCode ? this.rooms.get(client.roomCode) : undefined;
+        if (!room) return;
+        const worldRate = client.worldLimiter.consume(1);
+        if (!worldRate.allowed) {
+          this.send(client.ws, { type: 'error', code: 'RATE_LIMITED', message: 'Too many world changes' });
+          if (worldRate.shouldDisconnect) client.ws.close(1008, 'Rate limit exceeded');
+          return;
+        }
+        if (room.hostId !== client.id) {
+          this.send(client.ws, {
+            type: 'error',
+            code: 'NOT_HOST',
+            message: 'Only the room host can choose the world.',
+          });
+          return;
+        }
+        if (room.sim.phase !== 'lobby' && room.sim.phase !== 'finished') return;
+        if (room.worldId !== msg.worldId) {
+          room.worldId = msg.worldId;
+          // Only rebuild in the lobby. On the podium the finished results must stay intact;
+          // beginRace() rebuilds the simulation for the new world when the rematch starts.
+          if (room.sim.phase === 'lobby') {
+            room.sim = new RaceSimulation(getWorldTrack(room.worldId), Math.random, room.worldId);
+          }
+        }
+        room.lastActiveMs = Date.now();
+        this.broadcastRoomState(room);
+        return;
+      }
+
       case 'start_race': {
         const room = client.roomCode ? this.rooms.get(client.roomCode) : undefined;
         if (!room) return;
@@ -399,6 +436,9 @@ export class RoomManager {
       };
     });
 
+    if (room.sim.worldId !== room.worldId) {
+      room.sim = new RaceSimulation(getWorldTrack(room.worldId), Math.random, room.worldId);
+    }
     const initialEvents = room.sim.startRace(participants);
     room.lastActiveMs = Date.now();
     this.broadcastRoomState(room);
@@ -498,6 +538,7 @@ export class RoomManager {
   private buildRoomPayload(room: GameRoom): RoomStatePayload {
     return {
       code: room.code,
+      worldId: room.worldId,
       phase: room.sim.phase,
       hostId: room.hostId,
       maxPlayers: MAX_PLAYERS_PER_ROOM,

@@ -40,7 +40,27 @@ import {
   TRACK_MAX_ALTITUDE,
   TRACK_MIN_ALTITUDE,
   TRACK_SOFT_WALL,
+  START_GHOST_SEC,
+  START_GRID_ROW_GAP,
+  START_GRID_COL_OFFSET,
+  RUBBERBAND_TRAIL_GAP_START,
+  RUBBERBAND_TRAIL_MAX_BONUS,
+  RUBBERBAND_LEAD_GAP_START,
+  RUBBERBAND_LEAD_MAX_PENALTY,
+  SLIPSTREAM_MIN_GAP,
+  SLIPSTREAM_MAX_GAP,
+  SLIPSTREAM_LATERAL,
+  SLIPSTREAM_SPEED_BONUS,
+  SLIPSTREAM_TRAIL_BONUS,
+  RECOVERY_SLOW_SPEED,
+  RECOVERY_SLOW_TIME_SEC,
+  RECOVERY_WALL_TIME_SEC,
+  RECOVERY_BOOST_SEC,
+  HAZARD_SPEED_FACTOR,
+  HAZARD_HIT_COOLDOWN_SEC,
 } from './constants.js';
+import type { WorldHazard, WorldId } from './worlds.js';
+import { DEFAULT_WORLD_ID, getWorldHazards } from './worlds.js';
 import { DEFAULT_TRACK, SkyTrack } from './track.js';
 import type { BotPersonality } from './constants.js';
 import type {
@@ -97,9 +117,24 @@ export class RaceSimulation {
   private rng: () => number;
   private botStyleById = new Map<string, { personality: BotPersonality; pace: number }>();
 
-  constructor(track: SkyTrack = DEFAULT_TRACK, rng: () => number = Math.random) {
+  /** v22 catch-up: world hazards for this race (empty on the classic Sunset world). */
+  readonly worldId: WorldId;
+  readonly worldHazards: readonly WorldHazard[];
+  private prevStunByRacer = new Map<string, number>();
+  private slowTimeByRacer = new Map<string, number>();
+  private wallTimeByRacer = new Map<string, number>();
+  private hazardCooldownByRacer = new Map<string, number>();
+  private draftingIds = new Set<string>();
+
+  constructor(
+    track: SkyTrack = DEFAULT_TRACK,
+    rng: () => number = Math.random,
+    worldId: WorldId = DEFAULT_WORLD_ID,
+  ) {
     this.track = track;
     this.rng = rng;
+    this.worldId = worldId;
+    this.worldHazards = getWorldHazards(worldId);
     this.crateCooldowns = new Array(track.crates.length).fill(0);
     this.pinataCooldowns = new Array(track.pinatas.length).fill(0);
   }
@@ -120,6 +155,11 @@ export class RaceSimulation {
     this.padCooldownByRacer.clear();
     this.prevDriftByRacer.clear();
     this.botStyleById.clear();
+    this.prevStunByRacer.clear();
+    this.slowTimeByRacer.clear();
+    this.wallTimeByRacer.clear();
+    this.hazardCooldownByRacer.clear();
+    this.draftingIds.clear();
 
     const participants: Array<ParticipantSpec & { isBot: boolean }> = humans.map((h) => ({
       ...h,
@@ -147,8 +187,8 @@ export class RaceSimulation {
     const L = this.track.length;
     this.racers = participants.map((p, idx) => {
       const row = Math.floor(idx / 2);
-      const col = idx % 2 === 0 ? -4.8 : 4.8;
-      const startOffset = 10 + row * 7.5;
+      const col = idx % 2 === 0 ? -START_GRID_COL_OFFSET : START_GRID_COL_OFFSET;
+      const startOffset = 10 + row * START_GRID_ROW_GAP;
       const startS = this.track.wrapS(L - startOffset);
       return {
         id: p.id,
@@ -284,8 +324,14 @@ export class RaceSimulation {
     // Step hazards (Sticky Jam Clouds)
     this.stepHazards(dt, events);
 
-    // Gentle racer-to-racer bump separation
-    this.resolveRacerBumps();
+    // Start-collision grace: karts pass through each other for the first seconds so a
+    // messy launch cannot scatter the pack (server-authoritative for every racer).
+    // During the grace window karts still separate gently (never overlap) but get no
+    // elastic knock-back, so nobody is punted sideways off the racing line at launch.
+    this.resolveRacerBumps(this.isStartGraceActive());
+
+    // World hazards (lava vents, energy barriers, ice patches, sand drifts)
+    this.stepWorldHazards(dt, events);
 
     // Update live rankings
     this.updateRankings();
@@ -494,6 +540,11 @@ export class RaceSimulation {
       }
     }
 
+    // v22 catch-up: mild pack rubber-banding + slipstream (applies to humans and bots alike)
+    if (!r.finished && r.stunTimer <= 0) {
+      targetSpeed += this.computeCatchUpBonus(r);
+    }
+
     const accel = targetSpeed > r.speed ? 48 : 34;
     if (r.speed < targetSpeed) {
       r.speed = Math.min(targetSpeed, r.speed + accel * dt);
@@ -591,6 +642,136 @@ export class RaceSimulation {
     // Check track pickups & targets (swept along [prevS, r.s] so Turbo Pepper never tunnels)
     if (!r.finished) {
       this.checkTrackFeatures(r, prevS, events);
+    }
+
+    this.updateRecovery(r, dt, events);
+  }
+
+  /** True during the first START_GHOST_SEC of racing (start-collision grace). */
+  isStartGraceActive(): boolean {
+    return this.phase === 'racing' && this.raceElapsedMs < START_GHOST_SEC * 1000;
+  }
+
+  /**
+   * Mild Mario-Kart-style catch-up, computed from race positions only (fair, deterministic):
+   * - trailing racers gain a small speed bonus that grows with the gap to the leader;
+   * - a runaway leader eases off slightly;
+   * - slipstream: sitting just behind another racer in its wake grants a draft boost,
+   *   stronger for trailing racers.
+   */
+  computeCatchUpBonus(r: RacerState): number {
+    let bonus = 0;
+    let leaderProgress = -Infinity;
+    for (const o of this.racers) leaderProgress = Math.max(leaderProgress, o.totalProgress);
+    const gapToLeader = leaderProgress - r.totalProgress;
+    if (r.rank > 1 && gapToLeader > RUBBERBAND_TRAIL_GAP_START) {
+      bonus += Math.min(
+        RUBBERBAND_TRAIL_MAX_BONUS,
+        (gapToLeader - RUBBERBAND_TRAIL_GAP_START) * 0.045,
+      );
+    }
+    if (r.rank === 1) {
+      let second = -Infinity;
+      for (const o of this.racers) if (o !== r) second = Math.max(second, o.totalProgress);
+      const lead = second === -Infinity ? 0 : r.totalProgress - second;
+      if (lead > RUBBERBAND_LEAD_GAP_START) {
+        bonus -= Math.min(RUBBERBAND_LEAD_MAX_PENALTY, (lead - RUBBERBAND_LEAD_GAP_START) * 0.03);
+      }
+    }
+    if (this.isDrafting(r)) {
+      bonus += SLIPSTREAM_SPEED_BONUS + (r.rank > 1 && gapToLeader > RUBBERBAND_TRAIL_GAP_START ? SLIPSTREAM_TRAIL_BONUS : 0);
+    }
+    return bonus;
+  }
+
+  /** Slipstream check: another racer SLIPSTREAM_MIN_GAP..MAX_GAP ahead, close laterally/vertically. */
+  isDrafting(r: RacerState): boolean {
+    if (r.finished) return false;
+    for (const o of this.racers) {
+      if (o === r) continue;
+      const ds = this.track.signedDeltaS(r.s, o.s);
+      if (ds < SLIPSTREAM_MIN_GAP || ds > SLIPSTREAM_MAX_GAP) continue;
+      if (Math.abs(o.lateral - r.lateral) > SLIPSTREAM_LATERAL) continue;
+      if (Math.abs(o.altitude - r.altitude) > 3.2) continue;
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * Quick recovery: a racer that stays slow (stun/jam pile-up) or pinned to the outer wall
+   * for too long is re-centred on the racing line with cruise speed and a short boost,
+   * losing no distance. Server-authoritative.
+   */
+  private updateRecovery(r: RacerState, dt: number, events: GameEvent[]): void {
+    if (r.finished) return;
+    const slow = r.speed < RECOVERY_SLOW_SPEED ? (this.slowTimeByRacer.get(r.id) ?? 0) + dt : 0;
+    this.slowTimeByRacer.set(r.id, slow);
+    const pinned =
+      Math.abs(r.lateral) > TRACK_SOFT_WALL + 1.2 && r.speed < BASE_CRUISE_SPEED * 0.8
+        ? (this.wallTimeByRacer.get(r.id) ?? 0) + dt
+        : 0;
+    this.wallTimeByRacer.set(r.id, pinned);
+    // Right after a spin-out stun ends, trailing racers get a short recovery boost so a
+    // hit at the chaotic start does not drop them out of sight of the pack.
+    const prevStun = this.prevStunByRacer.get(r.id) ?? 0;
+    this.prevStunByRacer.set(r.id, r.stunTimer);
+    if (prevStun > 0 && r.stunTimer === 0 && r.rank > 1) {
+      r.boostTimer = Math.max(r.boostTimer, RECOVERY_BOOST_SEC);
+      r.speed = Math.max(r.speed, BASE_CRUISE_SPEED * 0.9);
+    }
+    if (slow >= RECOVERY_SLOW_TIME_SEC || pinned >= RECOVERY_WALL_TIME_SEC) {
+      this.slowTimeByRacer.set(r.id, 0);
+      this.wallTimeByRacer.set(r.id, 0);
+      r.lateral = Math.max(-6, Math.min(6, r.lateral * 0.25));
+      r.altitude = TRACK_CRUISE_ALTITUDE;
+      r.latVel = 0;
+      r.altVel = 0;
+      r.stunTimer = 0;
+      r.jamTimer = 0;
+      r.speed = Math.max(r.speed, BASE_CRUISE_SPEED);
+      r.boostTimer = Math.max(r.boostTimer, RECOVERY_BOOST_SEC);
+      if (r.shields === 0) r.shields = 1;
+      events.push(
+        this.emit('recover', { racerId: r.id, s: r.s, lateral: r.lateral, altitude: r.altitude }),
+      );
+    }
+  }
+
+  /** World hazards: mild, avoidable slow-downs with a per-racer cooldown. */
+  private stepWorldHazards(dt: number, events: GameEvent[]): void {
+    if (this.worldHazards.length === 0) return;
+    for (const [id, cd] of this.hazardCooldownByRacer) {
+      if (cd > 0) this.hazardCooldownByRacer.set(id, Math.max(0, cd - dt));
+    }
+    if (this.isStartGraceActive()) return;
+    for (const r of this.racers) {
+      if (r.finished) continue;
+      if ((this.hazardCooldownByRacer.get(r.id) ?? 0) > 0) continue;
+      for (const h of this.worldHazards) {
+        const ds = Math.abs(this.track.signedDeltaS(r.s, h.s));
+        if (ds > h.halfLen) continue;
+        if (Math.abs(r.lateral - h.lateral) > h.halfWid) continue;
+        // Aerial hazards only bite low flyers; ice/sand are deck hazards too.
+        if (r.altitude > 6.2) continue;
+        if (r.pepperTimer > 0) continue; // Turbo Pepper plows through
+        const factor = h.kind === 'ice_patch' ? 0.9 : HAZARD_SPEED_FACTOR;
+        r.speed *= factor;
+        if (h.kind === 'ice_patch') {
+          r.latVel += (r.lateral >= h.lateral ? 1 : -1) * 6;
+        }
+        this.hazardCooldownByRacer.set(r.id, HAZARD_HIT_COOLDOWN_SEC);
+        events.push(
+          this.emit('hazard', {
+            racerId: r.id,
+            value: h.id,
+            s: h.s,
+            lateral: h.lateral,
+            altitude: 0.5,
+          }),
+        );
+        break;
+      }
     }
   }
 
@@ -1114,7 +1295,7 @@ export class RaceSimulation {
    * - Adds a small elastic velocity kick so karts bounce apart instead of grinding.
    * - Near track edges the inward kart absorbs more of the push so nobody wedges on the wall.
    */
-  private resolveRacerBumps(): void {
+  private resolveRacerBumps(ghost = false): void {
     const n = this.racers.length;
     for (let i = 0; i < n; i++) {
       for (let j = i + 1; j < n; j++) {
@@ -1155,6 +1336,7 @@ export class RaceSimulation {
         b.altitude += ny * push * 2 * (1 - shareA);
 
         // Proportional elastic velocity kick (soft on grazes, bouncy on solid hits)
+        if (ghost) continue;
         const kick = Math.min(8.5, 0.8 + overlap * 3.2);
         a.latVel -= nx * kick * 2 * shareA;
         b.latVel += nx * kick * 2 * (1 - shareA);
@@ -1276,8 +1458,9 @@ export class RaceSimulation {
 
     // Fire blaster when rival or piñata is roughly ahead
     let fire = false;
+    const startGrace = this.isStartGraceActive();
     const fireChance = style === 'brawler' ? 0.34 : style === 'rookie' ? 0.14 : 0.22;
-    if (bot.fireCooldown <= 0 && this.rng() < fireChance) {
+    if (!startGrace && bot.fireCooldown <= 0 && this.rng() < fireChance) {
       for (const other of this.racers) {
         if (other.id === bot.id || other.finished) continue;
         const ds = this.track.signedDeltaS(bot.s, other.s);
@@ -1304,7 +1487,7 @@ export class RaceSimulation {
 
     // Use active item smartly
     let useItem = false;
-    if (bot.item) {
+    if (bot.item && !startGrace) {
       if (bot.item === 'pepper' || bot.item === 'coconut') {
         useItem = this.rng() < (style === 'brawler' ? 0.18 : 0.12);
       } else if (bot.item === 'jam') {
@@ -1383,12 +1566,20 @@ export class RaceSimulation {
       ringComboTimer: Math.round(r.ringComboTimer * 100) / 100,
       comebackActive:
         r.comebackItem === true && (r.pepperTimer > 0 || r.item === 'pepper' || r.item === 'coconut'),
+      drafting: this.draftingIds.has(r.id),
     }));
+
+    this.draftingIds.clear();
+    if (this.phase === 'racing') {
+      for (const r of this.racers) if (this.isDrafting(r)) this.draftingIds.add(r.id);
+    }
 
     return {
       tick: this.tick,
       serverTime: Date.now(),
       phase: this.phase,
+      worldId: this.worldId,
+      startGrace: this.isStartGraceActive(),
       countdownSec: Math.ceil(this.countdownTimer),
       raceElapsedMs: this.raceElapsedMs,
       racers,

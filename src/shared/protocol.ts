@@ -8,6 +8,7 @@ import {
   TRACK_MAX_ALTITUDE,
   TRACK_MIN_ALTITUDE,
 } from './constants.js';
+import { validateWorldId } from './worlds.js';
 import type { ClientMessage, PilotId, PlayerInput } from './types.js';
 
 const ROOM_CODE_REGEX = new RegExp(`^[${ROOM_CODE_ALPHABET}]{${ROOM_CODE_LENGTH}}$`);
@@ -17,6 +18,7 @@ const ALLOWED_CLIENT_TYPES = new Set([
   'update_profile',
   'set_ready',
   'start_race',
+  'set_world',
   'rematch',
   'leave_room',
   'input',
@@ -160,7 +162,13 @@ export function parseClientMessage(rawInput: string | Buffer | ArrayBuffer): Par
       const pilot = validatePilotId(parsed.pilot) ?? 'capy';
       const name = sanitizeDisplayName(parsed.name);
       const quickPlay = parsed.quickPlay === true;
-      return { ok: true, msg: { type: 'create_room', name, pilot, quickPlay } };
+      const worldId = validateWorldId(parsed.worldId);
+      return {
+        ok: true,
+        msg: worldId
+          ? { type: 'create_room', name, pilot, quickPlay, worldId }
+          : { type: 'create_room', name, pilot, quickPlay },
+      };
     }
     case 'join_room': {
       const code = validateRoomCode(parsed.code);
@@ -191,6 +199,11 @@ export function parseClientMessage(rawInput: string | Buffer | ArrayBuffer): Par
     }
     case 'start_race':
       return { ok: true, msg: { type: 'start_race' } };
+    case 'set_world': {
+      const worldId = validateWorldId(parsed.worldId);
+      if (!worldId) return { ok: false, error: 'Invalid world' };
+      return { ok: true, msg: { type: 'set_world', worldId } };
+    }
     case 'rematch':
       return { ok: true, msg: { type: 'rematch' } };
     case 'leave_room':

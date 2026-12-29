@@ -6,6 +6,7 @@ import { InputController } from './controls.js';
 import { GameNetwork } from './network.js';
 import { GameRenderer } from './scene/renderer.js';
 import { GameUI } from './ui.js';
+import { DEFAULT_WORLD_ID, validateWorldId, type WorldId } from '../shared/worlds.js';
 
 function readInviteRoomCode(): string | null {
   const params = new URLSearchParams(window.location.search);
@@ -55,6 +56,11 @@ function bootstrap(): void {
       setUrlRoomCode(room.code);
       ui.setRoomState(room);
 
+      const roomWorld = validateWorldId(room.worldId) ?? DEFAULT_WORLD_ID;
+      renderer.setWorld(roomWorld);
+      ui.setActiveWorld(roomWorld);
+      audio.setWorldTheme(roomWorld);
+
       if (room.phase === 'lobby') {
         controls.setEnabled(false);
         audio.setRacingIntensity(false);
@@ -89,15 +95,19 @@ function bootstrap(): void {
           network.updateProfile(currentName, pilot);
         }
       },
-      onQuickPlay(name, pilot) {
+      onQuickPlay(name, pilot, worldId) {
         audio.unlock();
         currentName = name;
-        network.createRoom(name, pilot, true);
+        network.createRoom(name, pilot, true, worldId);
       },
-      onCreateRoom(name, pilot) {
+      onCreateRoom(name, pilot, worldId) {
         audio.unlock();
         currentName = name;
-        network.createRoom(name, pilot, false);
+        network.createRoom(name, pilot, false, worldId);
+      },
+      onSelectWorld(worldId) {
+        audio.unlock();
+        network.setWorld(worldId);
       },
       onJoinRoom(code, name, pilot) {
         audio.unlock();
@@ -150,9 +160,42 @@ function bootstrap(): void {
     inviteCode,
   );
 
+  // Entry-lobby world preview (before a room exists): show the chosen world in the showroom.
+  ui.onWorldPreview((worldId: WorldId) => {
+    if (currentRoom) return;
+    renderer.setWorld(worldId);
+    audio.setWorldTheme(worldId);
+  });
+  {
+    const initial = ui.getSelectedWorld();
+    renderer.setWorld(initial);
+    audio.setWorldTheme(initial);
+  }
+
   function handleSnapshot(snapshot: RaceSnapshotPayload): void {
+    if (snapshot.worldId) {
+      const w = validateWorldId(snapshot.worldId);
+      if (w) {
+        renderer.setWorld(w);
+        ui.setActiveWorld(w);
+        audio.setWorldTheme(w);
+      }
+    }
     renderer.applySnapshot(snapshot);
     ui.updateSnapshot(snapshot);
+    ui.updateRivalMarkers(renderer.getRivalScreenMarkers(localPlayerId), snapshot, localPlayerId);
+
+    const meNow = snapshot.racers.find((r) => r.id === localPlayerId);
+    if (meNow) {
+      audio.setRaceDynamics({
+        phase: snapshot.phase,
+        lap: meNow.lap,
+        rank: meNow.rank,
+        total: snapshot.racers.length,
+        boosting: meNow.boostTimer > 0 || meNow.pepperTimer > 0,
+        drafting: meNow.drafting === true,
+      });
+    }
 
     if (snapshot.phase === 'finished') {
       renderer.setMode('podium', snapshot.racers);
@@ -235,6 +278,12 @@ function bootstrap(): void {
             ui.showLocalizedToast('toastFinalLap', '#ff8a65');
           }
         }
+        break;
+      case 'recover':
+        if (isMe) ui.showHudToast(document.documentElement.lang === 'es' ? '¡De vuelta a la pista!' : 'Back on track!', '#7dffe0');
+        break;
+      case 'hazard':
+        if (isMe) audio.playHit();
         break;
       case 'finish':
         if (isMe) audio.playFinish();

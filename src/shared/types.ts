@@ -185,7 +185,9 @@ export type GameEventKind =
   | 'drift_boost'
   | 'lap'
   | 'finish'
-  | 'countdown';
+  | 'countdown'
+  | 'recover'
+  | 'hazard';
 
 export interface GameEvent {
   id: number;
@@ -210,6 +212,8 @@ export interface RosterEntry {
 
 export interface RoomStatePayload {
   code: string;
+  /** v22: world chosen by the host (synced to everyone in the room). */
+  worldId?: import('./worlds.js').WorldId;
   phase: RoomPhase;
   hostId: string;
   maxPlayers: number;
@@ -255,10 +259,16 @@ export interface SnapshotRacer {
   ringComboTimer?: number;
   /** Optional: true while this racer holds a comeback-grade item effect window. */
   comebackActive?: boolean;
+  /** Optional: true while riding another racer's slipstream. */
+  drafting?: boolean;
 }
 
 export interface RaceSnapshotPayload {
   tick: number;
+  /** v22: world used for this race. */
+  worldId?: import('./worlds.js').WorldId;
+  /** v22: true during the start-collision grace window. */
+  startGrace?: boolean;
   serverTime: number;
   phase: RoomPhase;
   countdownSec: number;
@@ -273,11 +283,12 @@ export interface RaceSnapshotPayload {
 
 // Client -> Server messages
 export type ClientMessage =
-  | { type: 'create_room'; name: string; pilot: PilotId; quickPlay?: boolean }
+  | { type: 'create_room'; name: string; pilot: PilotId; quickPlay?: boolean; worldId?: import('./worlds.js').WorldId }
   | { type: 'join_room'; code: string; name: string; pilot: PilotId }
   | { type: 'update_profile'; name?: string; pilot?: PilotId }
   | { type: 'set_ready'; ready: boolean }
   | { type: 'start_race' }
+  | { type: 'set_world'; worldId: import('./worlds.js').WorldId }
   | { type: 'rematch' }
   | { type: 'leave_room' }
   | { type: 'input'; input: PlayerInput }

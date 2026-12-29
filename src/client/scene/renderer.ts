@@ -3,6 +3,8 @@ import { DEFAULT_TRACK, SkyTrack } from '../../shared/track.js';
 import type { GameEvent, PilotId, RaceSnapshotPayload, SnapshotRacer } from '../../shared/types.js';
 import { createHoverKart, type KartVisual } from './karts.js';
 import { createSkyEnvironment, SKY_HORIZON_COLOR, SKY_SUN_DIRECTION, type SkyEnvironment } from './skyDome.js';
+import { WORLD_THEMES } from './worldThemes.js';
+import { DEFAULT_WORLD_ID, getWorldTrack, type WorldId } from '../../shared/worlds.js';
 import { setTextureAnisotropy } from './textures.js';
 import { RaceVfx } from './vfx.js';
 import { createSkyWorld, type WorldVisuals } from './world.js';
@@ -27,15 +29,28 @@ interface InterpRacer {
   initialized: boolean;
 }
 
+export interface RivalScreenMarker {
+  id: string;
+  name: string;
+  pilot: PilotId;
+  rank: number;
+  x: number;
+  y: number;
+  angle: number;
+  offscreen: boolean;
+  gapM: number;
+  distM: number;
+}
+
 export class GameRenderer {
   readonly renderer: THREE.WebGLRenderer;
   readonly scene: THREE.Scene;
   readonly camera: THREE.PerspectiveCamera;
-  readonly track: SkyTrack;
+  track: SkyTrack;
 
   private readonly sky: SkyEnvironment;
-  private readonly world: WorldVisuals;
-  private readonly vfx: RaceVfx;
+  private world: WorldVisuals;
+  private vfx: RaceVfx;
 
   private mode: SceneMode = 'showroom';
   private localPlayerId: string | null = null;
@@ -59,6 +74,9 @@ export class GameRenderer {
   private currentFov = 62;
   private camRoll = 0;
   private readonly isMobile: boolean;
+  private hemiLight!: THREE.HemisphereLight;
+  private sunLight!: THREE.DirectionalLight;
+  private worldId: WorldId = DEFAULT_WORLD_ID;
   private readonly maxPixelRatio: number;
   private pixelRatio: number;
   private perfAccum = 0;
@@ -122,9 +140,11 @@ export class GameRenderer {
     // Golden-hour lighting rig: cool teal sky fill + warm ground bounce, warm sun key
     // aligned with the sky sun disc, and a soft cool rim from behind for cheerful separation.
     const hemi = new THREE.HemisphereLight(0xa6e6f2, 0xffc79a, 1.25);
+    this.hemiLight = hemi;
     this.scene.add(hemi);
 
     const sun = new THREE.DirectionalLight(0xffe3b8, 2.15);
+    this.sunLight = sun;
     sun.position.copy(SKY_SUN_DIRECTION).multiplyScalar(320);
     this.scene.add(sun);
 
@@ -151,6 +171,102 @@ export class GameRenderer {
     this.scene.add(this.showroomKart.root);
 
     window.addEventListener('resize', this.handleResize);
+  }
+
+  getWorldId(): WorldId {
+    return this.worldId;
+  }
+
+  /** v22: swap the track, scenery, sky palette and lighting to another world. */
+  setWorld(worldId: WorldId): void {
+    if (worldId === this.worldId) return;
+    this.worldId = worldId;
+    const disposeGroup = (g: THREE.Object3D) => {
+      g.traverse((o) => {
+        const m = o as THREE.Mesh;
+        if (m.geometry) m.geometry.dispose();
+        const mat = m.material as THREE.Material | THREE.Material[] | undefined;
+        if (Array.isArray(mat)) mat.forEach((x) => x.dispose());
+        else if (mat) mat.dispose();
+      });
+    };
+    this.scene.remove(this.world.root);
+    disposeGroup(this.world.root);
+    this.scene.remove(this.vfx.root);
+    disposeGroup(this.vfx.root);
+    for (const entry of this.racerMap.values()) {
+      this.scene.remove(entry.kart.root);
+    }
+    this.racerMap.clear();
+
+    this.track = getWorldTrack(worldId);
+    this.world = createSkyWorld(this.track, worldId);
+    this.scene.add(this.world.root);
+    this.vfx = new RaceVfx(this.track);
+    this.scene.add(this.vfx.root);
+
+    const theme = WORLD_THEMES[worldId];
+    this.sky.applyPalette(theme.sky);
+    this.scene.fog = new THREE.FogExp2(theme.sky.horizonColor, theme.fogDensity);
+    this.hemiLight.color.setHex(theme.hemiSky);
+    this.hemiLight.groundColor.setHex(theme.hemiGround);
+    this.sunLight.color.setHex(theme.sunColor);
+    this.sunLight.intensity = theme.sunIntensity;
+    this.showroomKart.root.position.copy(this.world.showroomAnchor).add(new THREE.Vector3(0, 0.9, 0));
+    this.camInitialized = false;
+  }
+
+  /**
+   * v22 visibility aid: screen-space positions of every rival, flagged when off-screen
+   * or behind the camera, with the along-track gap in metres (+ = rival ahead).
+   */
+  getRivalScreenMarkers(localId: string | null): RivalScreenMarker[] {
+    const out: RivalScreenMarker[] = [];
+    const snap = this.latestSnapshot;
+    if (!snap || this.mode !== 'race' || !localId) return out;
+    const local = snap.racers.find((r) => r.id === localId);
+    const localEntry = this.racerMap.get(localId);
+    if (!local) return out;
+    const w = this.renderer.domElement.clientWidth || window.innerWidth;
+    const h = this.renderer.domElement.clientHeight || window.innerHeight;
+    const L = this.track.length;
+    const prog = (r: SnapshotRacer) => (r.lap === 0 ? r.s - L : (r.lap - 1) * L + r.s);
+    const v = new THREE.Vector3();
+    for (const r of snap.racers) {
+      if (r.id === localId) continue;
+      const entry = this.racerMap.get(r.id);
+      if (!entry) continue;
+      entry.kart.root.getWorldPosition(v);
+      v.y += 2.2;
+      const camSpace = v.clone().applyMatrix4(this.camera.matrixWorldInverse);
+      const behind = camSpace.z > -0.5;
+      const ndc = v.clone().project(this.camera);
+      let nx = ndc.x;
+      let ny = ndc.y;
+      if (behind) {
+        nx = -nx;
+        ny = -Math.abs(ny) - 0.2;
+      }
+      const onScreen = !behind && Math.abs(nx) < 0.92 && Math.abs(ny) < 0.86 && ndc.z < 1;
+      // Clamp to screen edge for off-screen arrows
+      const cx = Math.max(-0.9, Math.min(0.9, nx));
+      const cy = Math.max(-0.78, Math.min(0.8, ny));
+      const gap = prog(r) - prog(local);
+      const dist = localEntry ? localEntry.kart.root.position.distanceTo(entry.kart.root.position) : Math.abs(gap);
+      out.push({
+        id: r.id,
+        name: r.name,
+        pilot: r.pilot,
+        rank: r.rank,
+        x: (cx * 0.5 + 0.5) * w,
+        y: (-cy * 0.5 + 0.5) * h,
+        angle: Math.atan2(-cy, cx),
+        offscreen: !onScreen,
+        gapM: gap,
+        distM: dist,
+      });
+    }
+    return out;
   }
 
   setFrameHook(fn: (dt: number) => void): void {

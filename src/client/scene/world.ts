@@ -1,6 +1,8 @@
 import * as THREE from 'three';
 import { TRACK_HALF_WIDTH } from '../../shared/constants.js';
-import { DEFAULT_TRACK, SkyTrack, TRACK_CONTROL_POINTS } from '../../shared/track.js';
+import { DEFAULT_TRACK, SkyTrack } from '../../shared/track.js';
+import { WORLDS, type WorldId } from '../../shared/worlds.js';
+import { applyWorldTint, buildThemeScenery, WORLD_THEMES } from './worldThemes.js';
 import {
   createBalloonTexture,
   createBoostPadTexture,
@@ -115,14 +117,14 @@ function composeMatrix(
 // World
 // ---------------------------------------------------------------------------
 
-export function createSkyWorld(track: SkyTrack = DEFAULT_TRACK): WorldVisuals {
+export function createSkyWorld(track: SkyTrack = DEFAULT_TRACK, worldId: WorldId = 'sunset'): WorldVisuals {
   const root = new THREE.Group();
   const L = track.length;
   const rng = makeRng(0xc0ffee);
 
   // Official Three.js CatmullRomCurve3 sharing the exact same control points
   const trackCurve = new THREE.CatmullRomCurve3(
-    TRACK_CONTROL_POINTS.map((p) => new THREE.Vector3(p.x, p.y, p.z)),
+    WORLDS[worldId].controlPoints.map((p) => new THREE.Vector3(p.x, p.y, p.z)),
     true,
     'catmullrom',
     0.5,
@@ -136,6 +138,7 @@ export function createSkyWorld(track: SkyTrack = DEFAULT_TRACK): WorldVisuals {
     roughness: 0.68,
     metalness: 0.02,
   });
+  deckMat.userData.tintRole = 'deck';
   const deckMesh = new THREE.Mesh(deckGeo, deckMat);
   root.add(deckMesh);
 
@@ -149,6 +152,7 @@ export function createSkyWorld(track: SkyTrack = DEFAULT_TRACK): WorldVisuals {
     emissiveIntensity: 0.45,
     roughness: 0.55,
   });
+  undersideMat.userData.tintRole = 'deck';
   root.add(new THREE.Mesh(undersideGeo, undersideMat));
 
   // Glowing energy strip running along the bottom of the keel
@@ -636,6 +640,7 @@ export function createSkyWorld(track: SkyTrack = DEFAULT_TRACK): WorldVisuals {
   // 8. Floating Grassy Islands with painted cliff strata, trees, windmills & monoliths
   const grassTex = createGrassTexture();
   const grassMat = new THREE.MeshStandardMaterial({ map: grassTex, roughness: 0.78 });
+  grassMat.userData.tintRole = 'islandTop';
   const cliffTex = createCliffTexture();
   cliffTex.repeat.set(3, 1);
   const cliffMat = new THREE.MeshStandardMaterial({
@@ -643,12 +648,16 @@ export function createSkyWorld(track: SkyTrack = DEFAULT_TRACK): WorldVisuals {
     roughness: 0.9,
     flatShading: true,
   });
+  cliffMat.userData.tintRole = 'islandRock';
+  const rimMat = new THREE.MeshStandardMaterial({ map: cliffTex, roughness: 0.9, side: THREE.DoubleSide });
+  rimMat.userData.tintRole = 'islandRock';
   const trunkMat = new THREE.MeshStandardMaterial({ color: 0x9a6232, roughness: 0.85 });
   const leafMats = [
     new THREE.MeshStandardMaterial({ color: 0x2fcf7a, roughness: 0.7, flatShading: true }),
     new THREE.MeshStandardMaterial({ color: 0x6fe08a, roughness: 0.7, flatShading: true }),
     new THREE.MeshStandardMaterial({ color: 0xffa8c5, roughness: 0.7, flatShading: true }),
   ];
+  for (const lm of leafMats) lm.userData.tintRole = 'foliage';
   const monolithMat = new THREE.MeshStandardMaterial({
     color: 0x38bdf8,
     emissive: 0x0ea5e9,
@@ -694,7 +703,7 @@ export function createSkyWorld(track: SkyTrack = DEFAULT_TRACK): WorldVisuals {
     // Rim of exposed earth between grass and cliff
     const rim = new THREE.Mesh(
       new THREE.CylinderGeometry(isl.radius * 0.93, isl.radius * 0.95, 1.4, 14, 1, true),
-      new THREE.MeshStandardMaterial({ map: cliffTex, roughness: 0.9, side: THREE.DoubleSide }),
+      rimMat,
     );
     rim.position.y = -2.2;
     g.add(rim);
@@ -1165,6 +1174,11 @@ export function createSkyWorld(track: SkyTrack = DEFAULT_TRACK): WorldVisuals {
   }
   root.add(podiumGroup);
 
+  // v22: world theme tint + landmark scenery + hazard markers
+  const themeScenery = buildThemeScenery(track, worldId);
+  root.add(themeScenery.group);
+  applyWorldTint(root, WORLD_THEMES[worldId]);
+
   const beaconColors = [0xfff1a8, 0x7dffe9, 0xff9f7a];
 
   return {
@@ -1179,6 +1193,7 @@ export function createSkyWorld(track: SkyTrack = DEFAULT_TRACK): WorldVisuals {
 
       // Waterfalls flow downward
       waterfallTex.offset.y = (time * 0.9) % 1;
+      themeScenery.update(time);
 
       // Start gantry beacons pulse alternately; chasing lights run along the banner
       beaconMats.forEach((m, i) => {

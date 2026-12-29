@@ -2,14 +2,28 @@
  * Procedural Web Audio API synthesizer for SKY CAPY: TURBO RALLY.
  * Zero external sound files; unlocks safely on first user gesture.
  */
+import { MusicEngine, type MusicSection } from './music.js';
+import type { WorldId } from '../shared/worlds.js';
+import type { RoomPhase } from '../shared/types.js';
+
+export interface RaceDynamicsInput {
+  phase: RoomPhase;
+  lap: number;
+  rank: number;
+  total: number;
+  boosting: boolean;
+  drafting: boolean;
+}
+
 export class ArcadeAudio {
+  private music: MusicEngine | null = null;
+  private worldTheme: WorldId = 'sunset';
+  private lastSection: MusicSection = 'menu';
   private ctx: AudioContext | null = null;
   private masterGain: GainNode | null = null;
   private musicGain: GainNode | null = null;
   private sfxGain: GainNode | null = null;
   private muted = readStoredMute();
-  private musicTimer: number | null = null;
-  private musicStep = 0;
   private racingIntensity = false;
   private lastDriftSfxAt = 0;
 
@@ -50,10 +64,34 @@ export class ArcadeAudio {
     return this.muted;
   }
 
+  setWorldTheme(id: WorldId): void {
+    this.worldTheme = id;
+    this.music?.setTheme(id);
+  }
+
+  /** v22: dynamic arrangement — intro at GO, race layers, final-lap intensity, boost/draft lift. */
+  setRaceDynamics(d: RaceDynamicsInput): void {
+    let section: MusicSection;
+    if (d.phase === 'countdown') section = 'menu';
+    else if (d.phase === 'racing') section = d.lap >= 3 ? 'final' : 'race';
+    else if (d.phase === 'finished') section = 'finish';
+    else section = 'menu';
+    let intensity = 0.35;
+    if (d.boosting) intensity += 0.3;
+    if (d.drafting) intensity += 0.15;
+    if (d.rank === 1) intensity += 0.1;
+    if (d.lap >= 3) intensity += 0.2;
+    this.lastSection = section;
+    this.music?.setDynamics({ section, intensity: Math.min(1, intensity) });
+  }
+
   setRacingIntensity(racing: boolean): void {
     this.racingIntensity = racing;
+    if (!racing && this.lastSection !== 'finish') {
+      this.music?.setDynamics({ section: 'menu', intensity: 0.2 });
+    }
     if (this.musicGain && this.ctx) {
-      this.musicGain.gain.setTargetAtTime(racing ? 0.24 : 0.13, this.ctx.currentTime, 0.25);
+      this.musicGain.gain.setTargetAtTime(racing ? 0.5 : 0.36, this.ctx.currentTime, 0.25);
     }
   }
 
@@ -73,7 +111,7 @@ export class ArcadeAudio {
         this.masterGain.connect(this.ctx.destination);
 
         this.musicGain = this.ctx.createGain();
-        this.musicGain.gain.value = this.racingIntensity ? 0.24 : 0.13;
+        this.musicGain.gain.value = this.racingIntensity ? 0.5 : 0.36;
         this.musicGain.connect(this.masterGain);
 
         this.sfxGain = this.ctx.createGain();
@@ -96,7 +134,9 @@ export class ArcadeAudio {
         }
 
         this.setupDynamicLayers();
-        this.startMusicLoop();
+        this.music = new MusicEngine(this.ctx, this.musicGain);
+        this.music.setTheme(this.worldTheme);
+        this.music.start();
       } catch {
         this.ctx = null;
       }
@@ -223,53 +263,6 @@ export class ArcadeAudio {
         this.driftOsc.frequency.setTargetAtTime(tier >= 3 ? 1175 : tier >= 2 ? 880 : 590, now, 0.1);
       }
     }
-  }
-
-  private startMusicLoop(): void {
-    if (this.musicTimer !== null) return;
-    // Sunny upbeat 136 BPM eighth-note arcade rally progression (C major / A minor pentatonic)
-    const bassNotes = [130.81, 130.81, 146.83, 146.83, 164.81, 164.81, 196.0, 174.61];
-    const leadNotes = [
-      523.25, 659.25, 783.99, 659.25, 880.0, 783.99, 659.25, 587.33,
-      523.25, 659.25, 783.99, 1046.5, 880.0, 783.99, 659.25, 783.99,
-    ];
-
-    this.musicTimer = window.setInterval(() => {
-      if (!this.ctx || !this.musicGain || this.ctx.state !== 'running' || this.muted) return;
-      const now = this.ctx.currentTime;
-      const step = this.musicStep++;
-
-      // Bouncy triangle bass
-      const bassFreq = bassNotes[Math.floor(step / 2) % bassNotes.length]!;
-      if (step % 2 === 0) {
-        this.tone(bassFreq, 'triangle', 0.16, 0.32, this.musicGain, now);
-      }
-
-      // Bright arcade synth arpeggio
-      const leadFreq = leadNotes[step % leadNotes.length]!;
-      const arpVol = this.racingIntensity ? 0.17 : 0.1;
-      this.tone(leadFreq, 'square', 0.09, arpVol, this.musicGain, now, 1800);
-
-      // Punchy kick on quarter notes during active racing
-      if (this.racingIntensity && step % 2 === 0) {
-        const osc = this.ctx.createOscillator();
-        const g = this.ctx.createGain();
-        osc.type = 'sine';
-        osc.frequency.setValueAtTime(145, now);
-        osc.frequency.exponentialRampToValueAtTime(42, now + 0.09);
-        g.gain.setValueAtTime(0.32, now);
-        g.gain.exponentialRampToValueAtTime(0.001, now + 0.1);
-        osc.connect(g);
-        g.connect(this.musicGain);
-        osc.start(now);
-        osc.stop(now + 0.11);
-      }
-
-      // Crisp off-beat hi-hat tick
-      if (this.racingIntensity && step % 2 === 1) {
-        this.noiseBurst(0.035, 0.07, 6500, this.musicGain, now);
-      }
-    }, 220);
   }
 
   private tone(
@@ -498,10 +491,7 @@ export class ArcadeAudio {
   }
 
   dispose(): void {
-    if (this.musicTimer !== null) {
-      clearInterval(this.musicTimer);
-      this.musicTimer = null;
-    }
+    this.music?.stop();
     if (this.dynTimer !== null) {
       clearInterval(this.dynTimer);
       this.dynTimer = null;

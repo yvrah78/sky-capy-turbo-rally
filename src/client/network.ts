@@ -1,3 +1,4 @@
+import type { WorldId } from '../shared/worlds.js';
 import type {
   ClientMessage,
   PilotId,
@@ -114,8 +115,12 @@ export class GameNetwork {
     }
   }
 
-  createRoom(name: string, pilot: PilotId, quickPlay = false): void {
-    this.send({ type: 'create_room', name, pilot, quickPlay });
+  createRoom(name: string, pilot: PilotId, quickPlay = false, worldId?: WorldId): void {
+    this.send(worldId ? { type: 'create_room', name, pilot, quickPlay, worldId } : { type: 'create_room', name, pilot, quickPlay });
+  }
+
+  setWorld(worldId: WorldId): void {
+    this.send({ type: 'set_world', worldId });
   }
 
   joinRoom(code: string, name: string, pilot: PilotId): void {
